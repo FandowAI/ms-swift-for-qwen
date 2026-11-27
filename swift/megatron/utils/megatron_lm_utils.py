@@ -187,7 +187,8 @@ def _optimizer_sharded_state_dict(optimizer, state_dict, optim_sd_kwargs):
     if is_torch_npu_available():
         from swift.model.npu_patch.megatron_checkpoint import optimizer_sharded_state_dict
         return optimizer_sharded_state_dict(optimizer, state_dict, **optim_sd_kwargs)
-    return optimizer.sharded_state_dict(state_dict, **optim_sd_kwargs)
+    from .checkpoint_cpu_state import optimizer_sharded_state_dict
+    return optimizer_sharded_state_dict(optimizer, state_dict, optim_sd_kwargs)
 
 
 def _load_optimizer_state_dict(optimizer, state_dict):
