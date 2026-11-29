@@ -204,6 +204,10 @@ Megatron 训练（`megatron sft/pt/rlhf`）在 Swift 参数入口前置 Megatron
 - fp8_recipe: 用于前向和反向传播中 FP8 张量的 FP8 算法方案。可选为'tensorwise', 'delayed', 'mxfp8', 'blockwise'。默认为'delayed'。其中blockwise fp8需要 cuda129 以上版本。
 - fp8_param_gather: 保持计算参数为 fp8（不使用任何其他中间数据类型），并在 fp8 格式下执行参数的 all-gather 操作。默认为False。
   - 提示：若想导出FP8权重格式，设置为True；否则设置为False。
+- fp8_expert_only: 仅 routed expert TEGroupedLinear 继承全局 delayed FP8，其他目标 TE 模块关闭 FP8。默认为False。没有原生量化覆盖接口的 TEDotProductAttention 会在前向（含激活重算）期间显式关闭 FP8 上下文，避免条件注意力路径注册额外的 amax 统计。
+- fp8_shared_expert: 在 routed expert 之外，额外为 `shared_experts.linear_fc1`（TEColumnParallelLinear）和 `linear_fc2`（TERowParallelLinear）启用 FP8。默认为False，要求 `fp8_expert_only=true`、`fp8_format=hybrid`、`fp8_recipe=delayed`、BF16 参数及 `fp8_param_gather=false`。不支持 FP4 参数存储、已有自定义 recipe 或 TE op-fuser；每个 shared expert 必须同时具备上述两种线性层。router、shared gate 和其他非专家模块保持原有 BF16 策略；若已配置 router 的 FP32 运算，也不会改变。
+- fp8_telemetry: 记录每个进程的原生 FP8 grouped GEMM 调用计数。默认为False；汇总计数不能代替逐模块精度验收。
+  - 同时启用 `fp8_shared_expert=true` 时，额外记录 `fp8_shared_gemm_linear_fc1_forward` 和 `fp8_shared_gemm_linear_fc2_forward`。它们分别统计对应 shared 线性层前向作用域内、两个输入均为 FP8 的普通原生 GEMM 成功派发次数，是每个进程自上次日志以来的增量，包含评估与激活重算的前向，不包含反向 GEMM。计数不会同步 GPU，不能证明 kernel 已完成或数值正确。原生 hook 面向 Transformer Engine 2.20.2 的 `generic_gemm(A, transa, B, transb, ...)`，应在 eager 模式下使用；仅 grouped GEMM 计数不能证明 shared expert 已使用 FP8。
 - fp8_amax_history_len: 每个张量记录 amax 历史的步数。默认为1024。
 - fp8_amax_compute_algo: 用于根据历史记录计算 amax 的算法。可选为'most_recent', 'max'。默认为'max'。
 
