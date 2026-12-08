@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import os
 import torch
 import torch.distributed as dist
 import torch.nn
@@ -71,9 +72,88 @@ class MegatronTrainer(BaseMegatronTrainer):
         lm_loss = lm_loss.clone()
         local_num_tokens = loss[1].detach().clone().to(torch.int)
         metrics = {'loss': reporting_loss}
-        if args.enable_channel_loss:
+        if getattr(self, '_grouped_eval_active', False):
+            metrics.update(self._grouped_eval_stats(losses, loss_mask, channels, packed_seq_params))
+        elif args.enable_channel_loss:
             metrics.update(self._compute_channel_loss(losses, loss_mask, channels, packed_seq_params))
         return (lm_loss, local_num_tokens, metrics)
+
+    def evaluate(self, val_data_iterator):
+        configured = os.getenv('BASELINE_EVAL_CHANNELS')
+        self._grouped_eval_cpt = os.getenv('MOE_GROUPED_VAL') == '1'
+        if configured and self._grouped_eval_cpt:
+            raise ValueError('Set only one grouped validation mode')
+        if self._grouped_eval_cpt:
+            self._eval_channels = ('business', 'general', 'adjacent', 'unknown')
+        else:
+            self._eval_channels = tuple(configured.split(',')) if configured else ()
+        enabled = bool(self._eval_channels)
+        if enabled and (self.args.context_parallel_size != 1 or self.args.task_type != 'causal_lm'):
+            raise ValueError('Grouped validation pilot supports causal LM with CP=1 only')
+        if enabled and self.args.enable_channel_loss:
+            raise ValueError('Grouped validation and training channel metrics are mutually exclusive')
+        self._grouped_eval_active = enabled
+        try:
+            return super().evaluate(val_data_iterator)
+        finally:
+            self._grouped_eval_active = False
+
+    def _grouped_eval_stats(self, losses, mask, channels, packed_seq_params):
+        labels_by_channel = {name: i for i, name in enumerate(self._eval_channels)}
+        device = losses.device
+        def ids(channels):
+            if self._grouped_eval_cpt:
+                indices = [labels_by_channel.get(channel, labels_by_channel['unknown']) for channel in channels]
+            else:
+                indices = [labels_by_channel[channel] for channel in channels]
+            return torch.tensor(indices, dtype=torch.long, device=device)
+        boundary_active = torch.zeros((), dtype=torch.float32, device=device)
+        if self.args.padding_free:
+            n = packed_seq_params.seq_lens.shape[0]
+            bounds = packed_seq_params.cu_seqlens_q[:n + 1].long()
+            used = int(bounds[-1])
+            if channels is None or len(channels) != n or losses.shape[0] != 1 or not 0 < used <= losses.shape[-1]:
+                raise ValueError('Grouped validation lost packed document channels')
+            token_channels = torch.repeat_interleave(ids(channels), bounds[1:] - bounds[:-1], output_size=used)
+            boundary_active = mask[0, bounds[1:] - 1].sum().float() + mask[0, used:].sum().float()
+            values = losses[0, :used].detach().float()
+            valid = mask[0, :used]
+        else:
+            if channels is None or len(channels) != losses.shape[0]:
+                raise ValueError('Grouped validation needs a channel for each sample')
+            token_channels = ids(channels).view(-1, 1).expand_as(mask).flatten()
+            values = losses.detach().float().flatten()
+            valid = mask.flatten()
+        stats = torch.zeros(len(self._eval_channels), 2, dtype=torch.float32, device=device)
+        stats.index_add_(0, token_channels, torch.stack((values * valid, valid.float()), dim=1))
+        result = {f'_grouped_{name}': stats[i] for i, name in enumerate(self._eval_channels)}
+        result['_grouped_boundary_active'] = torch.stack((boundary_active, torch.ones_like(boundary_active)))
+        return result
+
+    def compute_eval_metrics(self, metrics):
+        super().compute_eval_metrics(metrics)
+        if not getattr(self, '_grouped_eval_active', False) or not mpu.is_pipeline_last_stage(ignore_virtual=True):
+            return
+        zero = torch.zeros(2, dtype=torch.float32, device=get_current_device())
+        local = [metrics.pop(f'_grouped_{g}', zero) for g in self._eval_channels]
+        local.append(metrics.get('loss', zero))
+        local.append(metrics.pop('_grouped_boundary_active', zero))
+        gathered = torch.stack(local)
+        dist.all_reduce(gathered, op=dist.ReduceOp.SUM,
+                        group=mpu.get_data_parallel_group(with_context_parallel=True))
+        group_stats, total, boundary = gathered[:-2], gathered[-2], gathered[-1]
+        if boundary[0].item() or total[1].item() <= 0:
+            raise ValueError('Grouped validation has active cross-document/padding labels or no loss tokens')
+        torch.testing.assert_close(group_stats[:, 1].sum(), total[1], atol=0, rtol=0)
+        torch.testing.assert_close(group_stats[:, 0].sum(), total[0], atol=1e-3, rtol=1e-5)
+        for i, name in enumerate(self._eval_channels):
+            count = int(group_stats[i, 1].item())
+            metrics[f'tokens_{name}'] = count
+            if count:
+                metrics[f'loss_{name}'] = group_stats[i]
+        metrics['tokens_total'] = int(total[1].item())
+        if self._grouped_eval_cpt and metrics['tokens_business'] == 0:
+            raise ValueError('Formal validation is missing business targets')
 
     def _compute_channel_loss(self, losses, loss_mask, channels, packed_seq_params=None):
         args = self.args

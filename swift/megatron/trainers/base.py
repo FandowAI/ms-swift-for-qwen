@@ -621,6 +621,10 @@ class BaseMegatronTrainer(ABC):
         train_dataloader, val_dataloader = self._prepare_dataloader(train_dataset, val_dataset)
         train_data_iterator = iter(self.cyclic_iter(train_dataloader, use_origin_cyclic=use_origin_cyclic))
         val_data_iterator = None
+        if os.environ.get('BASELINE_EVAL_CHANNELS') or os.environ.get('MOE_GROUPED_VAL') == '1':
+            if self.args.virtual_pipeline_model_parallel_size is not None or val_dataloader is None:
+                raise ValueError('Grouped validation requires a fixed validation loader and no virtual pipeline')
+            self._grouped_val_loader = val_dataloader
         if val_dataset is not None:
             val_data_iterator = iter(self.cyclic_iter(val_dataloader, use_origin_cyclic=use_origin_cyclic))
         return train_data_iterator, val_data_iterator
@@ -943,6 +947,9 @@ class BaseMegatronTrainer(ABC):
                     f'learning_rate: {self._get_reported_learning_rate()}')
 
     def evaluate(self, val_data_iterator):
+        grouped_eval = os.environ.get('BASELINE_EVAL_CHANNELS') or os.environ.get('MOE_GROUPED_VAL') == '1'
+        if grouped_eval and not hasattr(self, '_sft_fixed_loader'):
+            val_data_iterator = iter(self.cyclic_iter(self._grouped_val_loader))
         args = self.args
         for m in self.wrapped_models:
             m.eval()
