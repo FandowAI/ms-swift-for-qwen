@@ -50,7 +50,7 @@ class CheckpointConfig(Config):
     # Background write after a frozen CPU staging snapshot; completion markers land post-write.
     # Incompatible with save_total_limit.
     async_save: bool = False
-    # The runtime always emits HF-format safetensors on both backends; False is rejected.
+    # False requires an explicit local Megatron checkpoint I/O provider in the Python supervised recipe.
     save_safetensors: bool = True
 
     # === Misc ===

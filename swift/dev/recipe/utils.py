@@ -2187,6 +2187,7 @@ def process_and_validate(
     *,
     rl_config: Optional['RLConfig'] = None,
     reward_config: Optional['RewardConfig'] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> None:
     """Process and validate the Configs before building anything heavy (idempotent per stage).
 
@@ -2223,6 +2224,7 @@ def process_and_validate(
         quantize_config=quantize_config,
         megatron_config=megatron_config,
         moe_config=moe_config,
+        checkpoint_io=checkpoint_io,
     )
 
 

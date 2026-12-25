@@ -137,6 +137,20 @@ Segmentation only decides when intermediate trajectories are scored; it does not
 
 ## Training callbacks
 
+Python callers of `run_pt` and `run_sft` can pass a `swift.dev.recipe.supervised.SupervisedEvalCallback` instance as `eval_callback=`. Use `configure_model(model, *, total_steps)` to schedule observations against the resolved step budget and register validation metrics. Use `should_select(metrics)` to validate or enrich results before logging and selection. Returning `False` keeps logging and `on_evaluate` but skips best-model tracking and saving on improvement for this pass. Periodic saves and early-stop callbacks run independently.
+
+Local full-parameter Megatron callers of `run_pt` / `run_sft` can pass `checkpoint_io=` with `save_safetensors=False`. Pass the same provider to `process_and_validate_configs` if invoked separately. Its `validate(ckpt, train, distributed)` checks capabilities. `start(model, dataloader, configs, output_dir, total_steps, eval_callback)` initializes or restores the run and returns `ResumeProgress`. After evaluation and early stopping, `after_step(state, *, best_step, requested, terminal)` yields committed directories for `on_save`. The provider owns the final save and the original model path stays intact. The default CLI still requires HF format. `swift.dev.recipe.megatron_checkpoint.NativeMegatronCheckpoint` provides synchronous storage for one rank, one chunk, plain FP32 parameter shards and unsharded Adam. The caller manages retention and resume sources.
+
+For local Megatron causal LM with sum-reduced cross entropy (CP=1, no VPP), register `GroupedValidation` in `configure_model`:
+
+```python
+from swift.dev.metric.grouped_validation import GroupedValidation
+
+model.add_metric(GroupedValidation, is_training=False, channels=('a', 'b'), packed=True)
+```
+
+Each document needs a `channel`, and packed inputs must retain cumulative lengths. The metric aggregates by valid token, producing `eval_loss`, `eval_tokens_total`, per-channel token counts and mean loss for each nonempty group. Unregistered channels raise by default; set `fallback` to an existing channel to collect them there. The name `total` is reserved.
+
 For GPU/NPU traces in v5 and v4, see [Training Profiling](./profiling.mdx).
 
 A callback is a `TrainCallback` subclass. Override only the events you need; the rest keep the default empty implementations. Add it to the same plugin file:

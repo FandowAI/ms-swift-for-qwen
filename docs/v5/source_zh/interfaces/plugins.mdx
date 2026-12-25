@@ -137,6 +137,20 @@ class StepFormat(RewardRule):
 
 ## 训练回调
 
+Python 调用 `run_pt` 或 `run_sft` 时，可用 `eval_callback=` 传入 `swift.dev.recipe.supervised.SupervisedEvalCallback` 实例。在 `configure_model(model, *, total_steps)` 中可按实际训练步数规划观察点、注册验证指标。`should_select(metrics)` 在写日志和选优前执行，可校验或补充指标；返回 `False` 时仍记录结果并触发 `on_evaluate`，本次不更新最佳模型或触发最佳保存。周期保存和早停回调独立运行。
+
+Python 全参 `run_pt` / `run_sft` 在本地 Megatron 模式下可显式传入 `checkpoint_io=` 并设置 `save_safetensors=False`。同一对象也要传给独立调用的 `process_and_validate_configs`。其 `validate(ckpt, train, distributed)` 检查能力，`start(model, dataloader, configs, output_dir, total_steps, eval_callback)` 初始化或恢复并返回 `ResumeProgress`。每步验证和早停完成后，`after_step(state, *, best_step, requested, terminal)` 返回已提交的目录供 `on_save` 使用。该接口接管最终保存，保留原模型路径。默认 CLI 仍要求 HF 格式。`swift.dev.recipe.megatron_checkpoint.NativeMegatronCheckpoint` 仅支持单 rank、单 chunk、简单全参 FP32 分片与非分布式 Adam 的同步存储，轮转和恢复来源由调用方管理。
+
+对于本地 Megatron 因果语言模型的 token 总和交叉熵（CP=1、无 VPP），可在 `configure_model` 中注册 `swift.dev.metric.grouped_validation.GroupedValidation`：
+
+```python
+from swift.dev.metric.grouped_validation import GroupedValidation
+
+model.add_metric(GroupedValidation, is_training=False, channels=('a', 'b'), packed=True)
+```
+
+每份文档须有 `channel`，packed 输入还须保留累积长度。指标按有效 token 汇总，输出 `eval_loss`、`eval_tokens_total` 和各组的 token 数及非空组的平均 loss。未登记的 channel 默认报错；设置 `fallback` 可将其并入一个已登记组。`total` 是保留名。
+
 v5 和 v4 的 GPU/NPU 采集配置见[训练性能采集](./profiling.mdx)。
 
 回调是 `TrainCallback` 子类，只覆盖需要的事件，其余保持默认空实现。加入同一个插件文件：

@@ -6,6 +6,7 @@ import sys
 from twinkle.processor.tasks import TASKS
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from swift.dev.callback import TrainCallback
 from swift.dev.config.adapter_config import has_adapter
 from swift.dev.recipe.batching import grouped_training_batches
 from swift.dev.recipe.utils import (StepState, build_generative_eval, build_save_knobs, evaluate_generate,
@@ -145,6 +146,17 @@ _WHOLE_BATCH_EVAL_TASKS = frozenset({task
                                     | {'reranker', 'generative_reranker'})
 
 
+class SupervisedEvalCallback(TrainCallback):
+    """Optional Python recipe hook for metrics that must be complete before best-model selection."""
+
+    def configure_model(self, model: TrainingModel, *, total_steps: int) -> None:
+        """Configure worker components via the model's public API before the first update."""
+
+    def should_select(self, metrics: dict) -> bool:
+        """Validate an eval result. Return False to log an observation without tracking or saving it."""
+        return True
+
+
 class _Evaluation:
 
     def __init__(
@@ -165,7 +177,9 @@ class _Evaluation:
         packed_eval: bool = False,
         save: Optional[Callable[[str], Any]] = None,
         save_on_best: bool = False,
+        eval_callback: Optional[SupervisedEvalCallback] = None,
     ):
+        self.eval_callback = eval_callback
         self.state, self.model = state, model
         self.eval_dataloader = eval_dataloader
         self.generative, self.micro_step_fn = generative, micro_step_fn
@@ -226,20 +240,22 @@ class _Evaluation:
             )
         if result is None:
             return None
+        select = self.eval_callback is None or self.eval_callback.should_select(result)
         self.history.append(result)
         self.state.tracker.log(result, self.state.global_step, stage='evaluation')
-        self.state.best_metric, self.best_step, self.best_ckpt = track_best(
-            result,
-            (self.state.best_metric, self.best_step, self.best_ckpt),
-            metric_for_best_model=self.metric_for_best_model,
-            greater_is_better=self.greater_is_better,
-            global_step=self.state.global_step,
-            output_dir=self.output_dir,
-        )
+        if select:
+            self.state.best_metric, self.best_step, self.best_ckpt = track_best(
+                result,
+                (self.state.best_metric, self.best_step, self.best_ckpt),
+                metric_for_best_model=self.metric_for_best_model,
+                greater_is_better=self.greater_is_better,
+                global_step=self.state.global_step,
+                output_dir=self.output_dir,
+            )
         self.state.publish_state(metrics=result)
         # save_strategy='best': track_best returns the CURRENT step only when this pass improved
         # the metric; step 0 is the untrained baseline, not an improvement worth checkpointing.
-        if (self.save_on_best and self.save is not None and self.state.global_step > 0
+        if (select and self.save_on_best and self.save is not None and self.state.global_step > 0
                 and self.best_step == self.state.global_step):
             self.save(f'checkpoint-{self.state.global_step}')
         self.state.handler.on_evaluate(metrics=result)
@@ -262,6 +278,7 @@ def fit_supervised(
     start_epoch: int,
     update_step: Callable[[list], None],
     save: Optional[Callable[[str], Any]] = None,
+    stop_without_prefetch: bool = False,
 ) -> None:
     """Run the shared epoch/update cadence; the model owns every micro-batch schedule."""
     epochs = math.ceil(train_config.num_train_epochs) if state.max_steps <= 0 else 10**9
@@ -286,6 +303,8 @@ def fit_supervised(
             state.micro_step += batch_count
             update_step(group)
             updates += 1
+            if stop_without_prefetch and (state.reached_max() or state.should_stop()):
+                break
         resumed_tail = epoch == start_epoch and state.global_step > 0
         if not updates and not resumed_tail and not state.reached_max() and not state.should_stop():
             raise ValueError(f'Epoch {epoch} yielded no training batches; no optimizer update is possible.')
@@ -312,6 +331,8 @@ def run_supervised(
     _save_final: bool = True,
     log_formatter: Optional[Callable[[dict, float], str]] = None,
     wire_callbacks: Optional[Callable[[Any], None]] = None,
+    eval_callback: Optional[SupervisedEvalCallback] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> List[dict]:
     """The supervised family's training main: resume, run the epochs, then the final save.
 
@@ -333,6 +354,13 @@ def run_supervised(
 
     # The dissolved component knob sets.
     ckpt = checkpoint_config
+    if checkpoint_io is not None:
+        if (ckpt is None or ckpt.save_safetensors or has_adapter(tuner_config) or configs.rl is not None
+                or not distributed_config.is_megatron or distributed_config.mode != 'local' or not _save_final):
+            raise ValueError('Native checkpoint I/O requires local full-parameter Megatron and final saving.')
+        checkpoint_io.validate(ckpt, train_config, distributed_config)
+    elif ckpt is not None and not ckpt.save_safetensors:
+        raise NotImplementedError('save_safetensors=false requires native checkpoint I/O.')
     megatron = megatron_config
     manual_gc = bool(megatron and megatron.manual_gc)
     manual_gc_steps = megatron.manual_gc_steps if megatron else 0
@@ -375,6 +403,9 @@ def run_supervised(
         log_formatter=log_formatter,
     )
     handler = state.handler
+    if eval_callback is not None:
+        eval_callback.configure_model(model, total_steps=max_steps)
+        handler.callbacks.insert(0, eval_callback)
     if wire_callbacks is not None:
         wire_callbacks(handler)
 
@@ -410,8 +441,9 @@ def run_supervised(
         eval_group_size=(max(1, train_config.gradient_accumulation_steps)
                          if _is_vpp_megatron(distributed_config) else 1),
         packed_eval=bool(dataset_config.packing),
-        save=save,
+        save=save if checkpoint_io is None else None,
         save_on_best=bool(ckpt and ckpt.save_strategy == 'best'),
+        eval_callback=eval_callback,
     )
     evaluate = evaluation.evaluate
 
@@ -430,7 +462,19 @@ def run_supervised(
             max_grad_norm=state.max_grad_norm, gradient_accumulation_steps=1, return_metrics=True)
         handler.on_optimizer_step()
         state.record(metrics=metrics)
-        state.step_tail(save=save, evaluate=evaluate)
+        if checkpoint_io is None:
+            state.step_tail(save=save, evaluate=evaluate)
+            return
+        # Defer periodic and callback requests until validation, selection and patience agree.
+        requests = []
+        state.step_tail(save=requests.append, evaluate=evaluate)
+        terminal = state.reached_max() or state.should_stop()
+        if terminal:
+            evaluation.final_eval()
+        state.publish_state()
+        for path in checkpoint_io.after_step(
+                handler.state, best_step=evaluation.best_step, requested=bool(requests), terminal=terminal):
+            handler.on_save(checkpoint_dir=path)
 
     # Assemble the resume state, then run.
     # Before any training step: a base-modifying LoRA init (pissa ...) needs its initial snapshot.
@@ -439,7 +483,17 @@ def run_supervised(
     handler.on_init_end()
     start_epoch = 0
     resume_dir = ckpt.resume_from_checkpoint if ckpt else None
-    if resume_dir:
+    if checkpoint_io is not None:
+        if not evaluation.eval_capable() or max_steps <= 0:
+            raise ValueError('Native checkpoint I/O requires evaluation and a resolved step budget.')
+        progress = checkpoint_io.start(model, dataloader, configs, output_dir, max_steps, eval_callback)
+        state.global_step, state.micro_step = progress.global_step, progress.micro_step
+        start_epoch = progress.start_epoch
+        selection = progress.component_states.get('selection')
+        if selection:
+            state.best_metric = selection['best']
+            evaluation.best_step = selection['best_step'] or 0
+    elif resume_dir:
         progress = resume_training(
             model,
             checkpoint_config=ckpt,
@@ -477,7 +531,8 @@ def run_supervised(
             train_config,
             start_epoch=start_epoch,
             update_step=update_step,
-            save=save,
+            save=save if checkpoint_io is None else None,
+            stop_without_prefetch=checkpoint_io is not None,
         )
         evaluation.final_eval()
         if load_best_model_at_end:
@@ -523,6 +578,8 @@ def run_supervised(
         cleanup(state.tracker.close)
         if cleanup_error is not None:
             raise cleanup_error
+    if checkpoint_io is not None:
+        return state.history
     ckpt_dir = save_final_checkpoint(model, save, enabled=_save_final)
     # A remote ckpt_dir is a twinkle:// URI in the server's store with no local dir; the run-level
     # args.json in output_dir already documents the run for --load_args.

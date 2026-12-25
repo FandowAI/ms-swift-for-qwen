@@ -1,7 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, get_args
+from typing import TYPE_CHECKING, Any, Optional, get_args
 
 from swift.dev.utils.logger import get_logger
 from .adapter_config import has_adapter
@@ -33,6 +33,7 @@ def validate_configs(
     moe_config: Optional['MoEConfig'] = None,
     *,
     training: bool = True,
+    checkpoint_io: Optional[Any] = None,
 ) -> None:
     """Validate cross-Config constraints before anything heavy is built; raises ValueError."""
     is_megatron = distributed_config.is_megatron
@@ -107,6 +108,7 @@ def validate_configs(
         is_megatron,
         training=training,
         logging_config=logging_config,
+        checkpoint_io=checkpoint_io,
     )
     _check_save_total_limit(checkpoint_config, is_megatron)
     _check_logging(logging_config)
@@ -3005,6 +3007,7 @@ def _check_checkpoint_runtime(
     *,
     training: bool,
     logging_config: Optional['LoggingConfig'] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> None:
     """Reject checkpoint semantics that the selected loop/backend cannot honor."""
     if not training or checkpoint_config is None:
@@ -3052,9 +3055,13 @@ def _check_checkpoint_runtime(
             'family (the ratio form 0<x<1 that the offline family resolves against total steps is not '
             'resolved here: a fraction saves EVERY step and a non-integer silently misaligns the cadence). '
             'Pass an integer step interval, or 0 to disable periodic saving.')
-    # Both backends always emit HF-format safetensors (the checkpoint contract), so False is dead
-    # config on either side -- reject it here rather than per-branch.
-    if not checkpoint_config.save_safetensors:
+    if checkpoint_io is not None:
+        if (checkpoint_config.save_safetensors or not is_megatron or distributed_config.mode != 'local'
+                or rl_config is not None or has_adapter(tuner_config)):
+            raise ValueError('Native checkpoint I/O requires local full-parameter Megatron supervised training '
+                             'with save_safetensors=false.')
+        checkpoint_io.validate(checkpoint_config, train_config, distributed_config)
+    elif not checkpoint_config.save_safetensors:
         raise NotImplementedError(
             'The dev runtime always writes HF-format safetensors checkpoints; use --save_safetensors true.')
     if not is_megatron:

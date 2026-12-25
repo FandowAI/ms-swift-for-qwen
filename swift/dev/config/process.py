@@ -194,6 +194,7 @@ def process_and_validate_configs(
     create_output_dir: bool = True,
     resolve_model: bool = True,
     before_validate: Optional[Callable[[], None]] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> None:
     """Process, validate, and initialize a parsed Config mapping."""
     from .distributed_config import DistributedConfig
@@ -234,6 +235,7 @@ def process_and_validate_configs(
         quantize_config=configs.get('quantize_config'),
         megatron_config=configs.get('megatron_config'),
         moe_config=configs.get('moe_config'),
+        checkpoint_io=checkpoint_io,
         training='train_config' in configs,
     )
     rollout_config = configs.get('rollout_config')

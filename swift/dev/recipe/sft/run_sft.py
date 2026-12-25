@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from swift.dev.config.adapter_config import has_adapter
 from swift.dev.recipe.configs import RecipeConfigs
 from swift.dev.recipe.offline import build_offline_objects
-from swift.dev.recipe.supervised import run_supervised
+from swift.dev.recipe.supervised import SupervisedEvalCallback, run_supervised
 from swift.dev.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -82,6 +82,8 @@ def run_sft(
     *,
     output_dir: str = 'output',
     _save_final: bool = True,
+    eval_callback: Optional[SupervisedEvalCallback] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> List[dict]:
     """Assemble and run causal-LM SFT from atomic Configs; returns the loss/grad_norm history.
 
@@ -117,13 +119,16 @@ def run_sft(
         megatron=megatron_config,
         moe=moe_config,
     )
-    cluster = build_offline_objects(configs, recipe='run_sft', configure_loss=sft_loss, output_dir=output_dir)
+    cluster = build_offline_objects(
+        configs, recipe='run_sft', configure_loss=sft_loss, output_dir=output_dir, checkpoint_io=checkpoint_io)
     return run_supervised(
         cluster,
         configs,
         micro_step_fn=_supervised_micro_kwargs(cluster.forward_task),
         output_dir=output_dir,
         _save_final=_save_final,
+        eval_callback=eval_callback,
+        checkpoint_io=checkpoint_io,
     )
 
 
@@ -142,6 +147,8 @@ def run_pt(
     *,
     output_dir: str = 'output',
     _save_final: bool = True,
+    eval_callback: Optional[SupervisedEvalCallback] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> List[dict]:
     """Run causal-LM pretraining while enforcing the non-chat loss contract (a tightened run_sft)."""
     if model_config.task_type not in (None, 'causal_lm'):
@@ -167,6 +174,8 @@ def run_pt(
         moe_config,
         output_dir=output_dir,
         _save_final=_save_final,
+        eval_callback=eval_callback,
+        checkpoint_io=checkpoint_io,
     )
 
 

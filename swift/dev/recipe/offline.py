@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 from functools import partial
 from twinkle.processor.tasks import get_task_spec
-from typing import TYPE_CHECKING, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from swift.dev.builder import build_dataloaders, build_dp_mesh, resolve_rl_dp_size
 from swift.dev.config.adapter_config import has_adapter
@@ -129,6 +129,7 @@ def build_offline_objects(
     auxiliary_groups: Sequence[tuple] = (),
     forward_task: Optional[str] = None,
     row_transform: Optional[Callable[[list], list]] = None,
+    checkpoint_io: Optional[Any] = None,
 ) -> OfflineResources:
     """Resolve data and budget before configuring the trainable model."""
     from twinkle.perf import Perf
@@ -156,6 +157,7 @@ def build_offline_objects(
         configs.moe,
         rl_config=rl_config,
         reward_config=configs.reward,
+        checkpoint_io=checkpoint_io,
     )
     if not remote or rl_config is not None:
         initialize_supervised_twinkle(
@@ -197,7 +199,7 @@ def build_offline_objects(
     resolve_step_intervals(train_config, configs.checkpoint, steps)
     build_config = model_config
     resume = configs.checkpoint.resume_from_checkpoint if configs.checkpoint is not None else None
-    if resume and not has_adapter(tuner_config) and not remote:
+    if resume and checkpoint_io is None and not has_adapter(tuner_config) and not remote:
         build_config = copy.copy(model_config)
         build_config.model = resume
 
