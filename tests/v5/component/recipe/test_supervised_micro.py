@@ -123,6 +123,143 @@ def test_r17_final_eval_follows_eval_strategy():
         assert calls == [1], strategy
 
 
+def test_observation_uses_cached_split_without_spending_patience(tmp_path):
+    import twinkle
+    from datasets import Dataset
+    from twinkle.processor import is_precollated, make_precollated_batch
+
+    from swift.dev.callback.builtins import EarlyStopCallback
+    from swift.dev.callback.handler import CallbackHandler
+    from swift.dev.recipe.sft.run_sft import _supervised_micro_kwargs
+    from swift.dev.recipe.supervised import SupervisedEvalCallback, _Evaluation
+
+    twinkle.initialize(mode='local')
+    path = str(tmp_path / 'observations')
+    Dataset.from_dict({
+        'input_ids': [[i, 2, 3] for i in range(1, 6)],
+        'labels': [[2, 3, -100]] * 5,
+        'lengths': [3] * 5
+    }).save_to_disk(path)
+    calls, seen, records, saves = [], [], [], []
+
+    class Hook(SupervisedEvalCallback):
+
+        def observation_dataset(self):
+            return [path], 3
+
+        def should_observe(self, step):
+            return True
+
+        def on_observation(self, metrics):
+            seen.append(metrics)
+
+    def forward(inputs, **kwargs):
+        assert is_precollated(inputs)
+        calls.append([b['input_ids'][0][0].item() if 'input_ids' in b else 0 for b in inputs])
+
+    template = SimpleNamespace(
+        task_type='causal_lm',
+        max_length=3,
+        tokenizer=None,
+        multimodal_graph_adapter=None,
+        model_meta=SimpleNamespace(is_multimodal=False),
+        prepare_row=lambda row: None,
+        pop_media=lambda row: {},
+        collate_media=lambda media: {})
+    train = TrainConfig(
+        eval_group_size=2,
+        eval_align_packs=True,
+        eval_iters=-1,
+        early_stop_interval=1,
+        metric_for_best_model='eval_loss')
+    configs = _configs(
+        dataset=DatasetConfig(
+            dataset=['unused'],
+            cached_val_dataset=['unused'],
+            packing=True,
+            packing_strategy='sequential',
+            dataloader_num_workers=0,
+            dataloader_pin_memory=False),
+        train=train,
+        template=TemplateConfig(padding_free=True),
+        distributed=DistributedConfig(backend='megatron', mode='local'))
+    hook = Hook()
+    stop = EarlyStopCallback(train)
+    handler = CallbackHandler([hook, stop])
+    state = SimpleNamespace(
+        handler=handler,
+        best_metric=None,
+        global_step=1,
+        max_steps=4,
+        reached_max=lambda: state.global_step >= 4,
+        should_stop=lambda: handler.control.should_training_stop,
+        tracker=SimpleNamespace(log=lambda metrics, *a, **kw: records.append(metrics)),
+        publish_state=lambda **kwargs: None,
+        display=SimpleNamespace(evaluate=lambda *a: None))
+    model = SimpleNamespace(
+        forward_only=forward,
+        calculate_loss=lambda **kwargs: None,
+        calculate_metric=lambda **kwargs: {'loss': 9. if state.global_step == 2 else 1.})
+    full = [[make_precollated_batch({'full': True}, 1)] for _ in range(4)]
+    ev = _Evaluation(
+        model,
+        full,
+        'causal_lm',
+        state,
+        train,
+        None,
+        _supervised_micro_kwargs('causal_lm'),
+        str(tmp_path),
+        manual_gc=False,
+        manual_gc_eval=False,
+        greater_is_better=False,
+        save=saves.append,
+        save_on_best=True,
+        packed_eval=True,
+        eval_callback=hook)
+    ev.prepare_observation(configs, template)
+    ev.evaluate()
+    ev.evaluate()  # A callback can request the periodic evaluation again at the same step.
+    ev.observe()
+    state.global_step = 2
+    ev.observe()
+    assert calls == [[0, 0], [0, 0], [1, 2], [3]]
+    assert seen == [{'step': 2, 'eval_loss': 9.}] and records[-1]['observation_eval_loss'] == 9.
+    assert not state.should_stop() and ev.best_step == 1 and len(ev.history) == 1
+    assert configs.dataset.cached_val_dataset == ['unused'] and train.eval_iters == -1 and train.eval_align_packs
+    state.global_step = 3
+    handler.control.should_training_stop = True
+    ev.observe()
+    handler.control.should_training_stop = False
+    state.global_step = 4
+    ev.observe()
+    ev.final_eval()
+    ev.final_eval()
+    assert calls[4:] == [[0, 0], [0, 0]]
+    assert state.should_stop() and saves == ['checkpoint-1']
+    assert [m['step'] for m in ev.history] == [1, 4]
+
+
+def test_observation_rejects_an_unplanned_megatron_group(tmp_path):
+    from swift.dev.config import MegatronConfig
+    from swift.dev.recipe.offline import build_observation_dataloader
+
+    configs = _configs(
+        dataset=DatasetConfig(packing=True),
+        distributed=DistributedConfig(backend='megatron', mode='local', parallel_spec='pp2vpp2'),
+        megatron=MegatronConfig(megatron_extra_kwargs={'microbatch_group_size_per_vp_stage': 4}))
+    with pytest.raises(ValueError, match='set microbatch_group_size_per_vp_stage on TrainConfig'):
+        build_observation_dataloader(configs, SimpleNamespace(task_type='causal_lm'), [str(tmp_path)], 2, 8)
+
+
+@pytest.mark.parametrize('paths,limit', [([], -1), ('path', -1), (['path'], 0), (['path'], -2), (['path'], True)])
+def test_observation_rejects_invalid_sources_and_limits(paths, limit):
+    from swift.dev.recipe.offline import build_observation_dataloader
+
+    with pytest.raises(ValueError, match='Observation'):
+        build_observation_dataloader(_configs(), None, paths, limit, 2)
+
+
 def test_r18_unnamed_actor_param_dtype_stores_a_lora_base_in_the_compute_dtype():
     """The strategy upcasts only params requiring grad, so a frozen LoRA base stores in the compute
     dtype (None); full-parameter keeps float32 and a named --actor_param_dtype wins."""

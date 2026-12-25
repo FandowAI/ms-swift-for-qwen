@@ -152,6 +152,17 @@ class SupervisedEvalCallback(TrainCallback):
     def configure_model(self, model: TrainingModel, *, total_steps: int) -> None:
         """Configure worker components via the model's public API before the first update."""
 
+    def observation_dataset(self) -> Optional[tuple[list[str], int]]:
+        """Optionally return (cached validation paths, eval_iters) once, on every rank."""
+        return None
+
+    def should_observe(self, step: int) -> bool:
+        """Request a separate observation on an otherwise unevaluated, non-terminal update."""
+        return False
+
+    def on_observation(self, metrics: dict) -> None:
+        """Receive observation metrics without triggering the regular evaluation callbacks."""
+
     def should_select(self, metrics: dict) -> bool:
         """Validate an eval result. Return False to log an observation without tracking or saving it."""
         return True
@@ -198,7 +209,9 @@ class _Evaluation:
             self.micro_batch_size = None
         else:
             self.micro_batch_size = train_config.per_device_eval_batch_size
-        self.eval_group_size = eval_group_size
+        self.eval_group_size = train_config.eval_group_size or eval_group_size
+        self.grouped_packed_eval = train_config.eval_group_size is not None
+        self.observation = None
         self.save, self.save_on_best = save, save_on_best
         self.history = []
         self.best_step, self.best_ckpt, self.warned_eval_dp = 0, None, False
@@ -209,8 +222,52 @@ class _Evaluation:
         return self.eval_enabled and (self.generative is not None
                                       if self.predict_with_generate else self.eval_dataloader is not None)
 
+    def prepare_observation(self, configs: RecipeConfigs, template) -> None:
+        """Build the optional loader once, before any updates."""
+        if self.eval_callback is None:
+            return
+        spec = self.eval_callback.observation_dataset()
+        if spec is None:
+            return
+        if not self.eval_capable() or self.predict_with_generate or self.state.max_steps <= 0:
+            raise ValueError('Observations require regular loss evaluation and a resolved step budget.')
+        from swift.dev.recipe.offline import build_observation_dataloader
+
+        paths, limit = spec
+        loader = build_observation_dataloader(configs, template, paths, limit, self.eval_group_size)
+        self.observation = loader, limit
+
+    def observe(self) -> None:
+        """A regular evaluation or termination at this step always takes precedence."""
+        if self.observation is None or self.state.reached_max() or self.state.should_stop():
+            return
+        step = self.state.global_step
+        if (self.history and self.history[-1]['step'] == step) or not self.eval_callback.should_observe(step):
+            return
+        loader, limit = self.observation
+        result = self._loss(loader, limit, grouped=True)
+        self.eval_callback.on_observation(result)
+        record = {f'observation_{key}': value for key, value in result.items() if key != 'step'}
+        self.state.tracker.log(dict(record, step=step), step, stage='evaluation')
+
+    def _loss(self, loader: DataLoader, limit: int, *, grouped: bool) -> Optional[dict]:
+        return evaluate_loss(
+            self.model,
+            loader,
+            eval_iters=limit,
+            manual_gc=self.manual_gc,
+            manual_gc_eval=self.manual_gc_eval,
+            micro_step_kwargs=self.micro_step_fn,
+            global_step=self.state.global_step,
+            micro_batch_size=self.micro_batch_size,
+            eval_group_size=self.eval_group_size,
+            grouped_packed_eval=grouped)
+
     def evaluate(self) -> Optional[dict]:
         """Run one evaluation pass (val-loss or generative) and track the best checkpoint."""
+        # A step-end request can coincide with the periodic evaluation or the final pass.
+        if self.history and self.history[-1]['step'] == self.state.global_step:
+            return self.history[-1]
         if self.predict_with_generate:
             self.state.handler.on_predict()
             import torch.distributed as dist
@@ -227,17 +284,7 @@ class _Evaluation:
                 self.warned_eval_dp = True
             result = evaluate_generate(self.generative, global_step=self.state.global_step)
         else:
-            result = evaluate_loss(
-                self.model,
-                self.eval_dataloader,
-                eval_iters=self.eval_iters,
-                manual_gc=self.manual_gc,
-                manual_gc_eval=self.manual_gc_eval,
-                micro_step_kwargs=self.micro_step_fn,
-                global_step=self.state.global_step,
-                micro_batch_size=self.micro_batch_size,
-                eval_group_size=self.eval_group_size,
-            )
+            result = self._loss(self.eval_dataloader, self.eval_iters, grouped=self.grouped_packed_eval)
         if result is None:
             return None
         select = self.eval_callback is None or self.eval_callback.should_select(result)
@@ -277,6 +324,7 @@ def fit_supervised(
     *,
     start_epoch: int,
     update_step: Callable[[list], None],
+    finish_update: Optional[Callable[[], None]] = None,
     save: Optional[Callable[[str], Any]] = None,
     stop_without_prefetch: bool = False,
 ) -> None:
@@ -294,6 +342,9 @@ def fit_supervised(
         state.handler.on_epoch_begin()
         updates = 0
         exhausted = True
+        # Map-style observation loaders need the epoch's stop decision before choosing their last pass.
+        epoch_batches = len(dataloader) if finish_update is not None else None
+        pending = False
         for group, batch_count in grouped_training_batches(dataloader, state.ga):
             # Check the budget BEFORE consuming the batch: a budget landing on the epoch's last batch exhausts
             # the iterator naturally (a completed boundary), while a mid-epoch cut finds a further batch.
@@ -303,6 +354,10 @@ def fit_supervised(
             state.micro_step += batch_count
             update_step(group)
             updates += 1
+            if finish_update is not None:
+                pending = state.micro_step % epoch_batches == 0
+                if not pending:
+                    finish_update()
             if stop_without_prefetch and (state.reached_max() or state.should_stop()):
                 break
         resumed_tail = epoch == start_epoch and state.global_step > 0
@@ -310,6 +365,8 @@ def fit_supervised(
             raise ValueError(f'Epoch {epoch} yielded no training batches; no optimizer update is possible.')
         state.publish_state()
         state.handler.on_epoch_end()
+        if pending:
+            finish_update()
         if state.history:
             # history[-1] is the record the last state.record() already persisted, so this call is a
             # re-emission for the epoch-boundary fan-out only.
@@ -445,7 +502,21 @@ def run_supervised(
         save_on_best=bool(ckpt and ckpt.save_strategy == 'best'),
         eval_callback=eval_callback,
     )
+    evaluation.prepare_observation(configs, cluster.template)
     evaluate = evaluation.evaluate
+    requests = []
+
+    def finish_update() -> None:
+        evaluation.observe()
+        if checkpoint_io is None:
+            return
+        terminal = state.reached_max() or state.should_stop()
+        if terminal:
+            evaluation.final_eval()
+        state.publish_state()
+        for path in checkpoint_io.after_step(
+                handler.state, best_step=evaluation.best_step, requested=bool(requests), terminal=terminal):
+            handler.on_save(checkpoint_dir=path)
 
     def update_step(samples: list) -> None:
         """Submit one update; every backend schedules its micro-batches internally."""
@@ -462,19 +533,11 @@ def run_supervised(
             max_grad_norm=state.max_grad_norm, gradient_accumulation_steps=1, return_metrics=True)
         handler.on_optimizer_step()
         state.record(metrics=metrics)
-        if checkpoint_io is None:
-            state.step_tail(save=save, evaluate=evaluate)
-            return
         # Defer periodic and callback requests until validation, selection and patience agree.
-        requests = []
-        state.step_tail(save=requests.append, evaluate=evaluate)
-        terminal = state.reached_max() or state.should_stop()
-        if terminal:
-            evaluation.final_eval()
-        state.publish_state()
-        for path in checkpoint_io.after_step(
-                handler.state, best_step=evaluation.best_step, requested=bool(requests), terminal=terminal):
-            handler.on_save(checkpoint_dir=path)
+        requests.clear()
+        state.step_tail(save=save if checkpoint_io is None else requests.append, evaluate=evaluate)
+        if evaluation.observation is None and checkpoint_io is not None:
+            finish_update()
 
     # Assemble the resume state, then run.
     # Before any training step: a base-modifying LoRA init (pissa ...) needs its initial snapshot.
@@ -531,6 +594,7 @@ def run_supervised(
             train_config,
             start_epoch=start_epoch,
             update_step=update_step,
+            finish_update=finish_update if evaluation.observation is not None else None,
             save=save if checkpoint_io is None else None,
             stop_without_prefetch=checkpoint_io is not None,
         )

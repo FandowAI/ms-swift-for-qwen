@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Validation-only token statistics from Twinkle's causal-LM forward, before track_best."""
+"""Token statistics from Twinkle's causal-LM scores or native per-channel sums."""
 
 import math
 import torch
@@ -76,17 +76,65 @@ def channel_stats(batch, logps, *, channels, packed=False, fallback=None):
     return stats
 
 
-class GroupedValidation(Metric):
-    """Reduce once per evaluation over DP, then share the last stage's result over PP."""
+def _native_stats(batches, outputs, channels):
+    """Audit native sums against unpacked document counts, without reading logps or recomputing CE."""
+    native = outputs['channel_loss']
+    if not isinstance(native, dict) or not native:
+        raise ValueError('Missing native channel_loss statistics')
+    names, counts = [], []
+    for batch in batches:
+        labels = batch['labels']
+        keys = batch['channel']
+        keys = [keys] if isinstance(keys, str) else keys
+        if labels.ndim != 2 or not keys or len(keys) != labels.shape[0]:
+            raise ValueError('Expected one channel per unpacked document')
+        if any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError('Missing document channel')
+        names.extend(keys)
+        counts.append(labels.ne(-100).sum(-1))
+    if set(names) != native.keys():
+        raise ValueError('Native channel keys disagree with document channels')
+    indices = {key: i for i, key in enumerate(native)}
+    if any(key not in channels for key in indices):
+        raise ValueError('Unregistered native channel')
+    if any(not torch.is_tensor(v) or v.shape != (2, ) or not v.is_floating_point() for v in native.values()):
+        raise ValueError('Expected a [loss_sum, token_count] tensor per channel')
+    values = torch.stack(list(native.values())).detach().double()
+    device = values.device
+    expected = values.new_zeros(len(native))
+    expected.index_add_(0, torch.tensor([indices[key] for key in names], device=device), torch.cat(counts).double())
+    valid = (
+        torch.isfinite(values).all() & (values >= 0).all() & values[:, 1].eq(expected).all()
+        & ((expected > 0) | values[:, 0].eq(0)).all())
+    loss = torch.as_tensor(outputs['loss'], device=device, dtype=torch.float64).detach().reshape(())
+    tokens = torch.as_tensor(outputs['num_tokens'], device=device, dtype=torch.float64).detach().reshape(())
+    valid = valid & (values[:, 1].sum() == tokens) & torch.isclose(values[:, 0].sum(), loss, atol=1e-3, rtol=1e-5)
+    destinations = [channels.index(key) for key in indices]
+    stats = values.new_zeros((len(channels) + 1, 2))
+    stats[:-1].index_add_(0, torch.tensor(destinations, device=device), values)
+    stats[-1] = values.sum(0)
+    # Carry invalid totals through the common DP/PP reduction without synchronizing the host per update.
+    stats[-1, 0].masked_fill_(~valid, math.nan)
+    return stats
 
-    def __init__(self, device_mesh, process_group, *, channels, packed=False, fallback=None):
+
+class GroupedValidation(Metric):
+    """Reduce once per evaluation or update over DP, then share the last stage's result over PP."""
+
+    def __init__(self, device_mesh, process_group, *, channels, packed=False, fallback=None, native_stats=False):
         super().__init__(device_mesh, process_group)
         if (not channels or len(set(channels)) != len(channels) or 'total' in channels
                 or (fallback is not None and fallback not in channels)):
             raise ValueError('Expected distinct validation channels excluding total, and a registered fallback')
         self.channels = tuple(channels)
+        if native_stats and any(not isinstance(name, str) or not name for name in self.channels):
+            raise ValueError('Native statistics require named channels')
+        if native_stats and fallback is not None:
+            raise ValueError(
+                'Native statistics require registered channel names; fallback cannot rename LossMetric keys.')
         self.packed = packed
         self.fallback = fallback
+        self.native_stats = native_stats
         self.pipeline = None
         if device_mesh is not None:
             if device_mesh.cp_world_size > 1:
@@ -111,18 +159,24 @@ class GroupedValidation(Metric):
             return
         try:
             batches = inputs if isinstance(inputs, list) else [inputs]
-            logps = outputs['logps']
-            if not isinstance(logps, list):
-                logps = logps.split([b['labels'].shape[0] for b in batches])
-            total = None
-            for batch, scores in zip(batches, logps, strict=True):
-                stats = channel_stats(batch, scores, channels=self.channels, packed=self.packed, fallback=self.fallback)
-                total = stats if total is None else total + stats
-            if (total is None or total[-1, 1] != outputs['num_tokens']
-                    or not math.isclose(float(total[-1, 0]), float(outputs['loss']), abs_tol=1e-3, rel_tol=1e-5)):
-                raise ValueError('Grouped loss or valid-token count disagrees with native CE')
+            if self.native_stats:
+                if kwargs.get('loss_reduction', 'sum') != 'sum':
+                    raise ValueError('Native channel statistics require sum reduction')
+                total = _native_stats(batches, outputs, self.channels)
+            else:
+                logps = outputs['logps']
+                if not isinstance(logps, list):
+                    logps = logps.split([b['labels'].shape[0] for b in batches])
+                total = None
+                for batch, scores in zip(batches, logps, strict=True):
+                    stats = channel_stats(
+                        batch, scores, channels=self.channels, packed=self.packed, fallback=self.fallback)
+                    total = stats if total is None else total + stats
+                if (total is None or total[-1, 1] != outputs['num_tokens']
+                        or not math.isclose(float(total[-1, 0]), float(outputs['loss']), abs_tol=1e-3, rel_tol=1e-5)):
+                    raise ValueError('Grouped loss or valid-token count disagrees with native CE')
             self.stats = total if self.stats is None else self.stats + total
-        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, IndexError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError) as exc:
             # Rank-local rejection must not strand peers in the next pipeline forward.
             self.error = str(exc) or type(exc).__name__
 

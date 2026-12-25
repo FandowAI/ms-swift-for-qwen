@@ -522,10 +522,17 @@ def _derive_virtual_pipeline(distributed_config: 'DistributedConfig', is_megatro
                     f'pipeline_model_parallel_layout describes {num_stages} stages, which is not divisible by '
                     f'pipeline_model_parallel_size={pp}. Each pipeline rank has to hold a whole number of '
                     'virtual stages.')
-            distributed_config.virtual_pipeline_model_parallel_size = num_stages // pp
+            width = num_stages // pp
+            configured = distributed_config.virtual_pipeline_model_parallel_size
+            if distributed_config.parallel_spec:
+                configured = distributed_config.parallel_axes.get('vpp_size') or 1
+            if configured is not None and configured != width:
+                raise ValueError(f'pipeline_model_parallel_layout requires VPP={width}, which conflicts with '
+                                 f'the configured VPP={configured}.')
+            distributed_config.virtual_pipeline_model_parallel_size = width
     if distributed_config.virtual_pipeline_model_parallel_size == 1:
         distributed_config.virtual_pipeline_model_parallel_size = None
-    if distributed_config.virtual_pipeline_model_parallel_size is None:
+    if (distributed_config.parallel_axes.get('vpp_size') or 1) <= 1:
         distributed_config.overlap_p2p_comm = False
         distributed_config.align_param_gather = False
     if distributed_config.batch_p2p_comm is None:

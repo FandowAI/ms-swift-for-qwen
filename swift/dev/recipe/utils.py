@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 from dataclasses import asdict, replace
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from swift.dev.config.adapter_config import has_adapter
@@ -2429,12 +2430,13 @@ def evaluate_loss(
     global_step: int,
     micro_batch_size: Optional[int] = 1,
     eval_group_size: int = 1,
+    grouped_packed_eval: bool = False,
 ) -> Optional[dict]:
     """Val-loss eval: the normalized per-token loss over eval_dataloader (None if there is none).
 
-    Each val batch runs ``forward_only`` then ``calculate_loss``; a final
+    Each group runs ``forward_only`` then ``calculate_loss``; a final
     ``calculate_metric(False)`` aggregates and resets. ``eval_group_size`` batches N dataloader
-    batches per forward for Megatron's VPP scheduler (a trailing partial group is dropped).
+    batches per forward. Explicit packed grouping keeps a validated short final forward.
     ``micro_batch_size=None`` submits each batch as one whole forward (record-level tasks and
     packed eval rows).
     """
@@ -2452,18 +2454,30 @@ def evaluate_loss(
         # 'task'/'micro_batch_size' must NOT: the remote AdapterRequest declares neither.
         model.calculate_loss(**{k: v for k, v in kwargs.items() if k not in ('inputs', 'task', 'micro_batch_size')})
 
+    if grouped_packed_eval:
+        from twinkle.processor import is_precollated
+
+        expected = len(eval_dataloader)
+        if eval_iters > 0:
+            expected = min(expected, eval_iters)
+            eval_dataloader = islice(eval_dataloader, eval_iters)
     group: list = []
-    consumed = 0
+    consumed = total = 0
     for index, batch in enumerate(eval_dataloader):
         if eval_iters > 0 and index >= eval_iters:
             break
+        if grouped_packed_eval and (not is_precollated(batch) or len(batch) != 1):
+            raise ValueError('Expected one independently precollated packed validation batch per DP rank.')
         group.extend(batch)
         consumed += 1
+        total += 1
         if consumed == eval_group_size:
             _forward(group)
             group, consumed = [], 0
+    if grouped_packed_eval and total != expected:
+        raise ValueError(f'Expected {expected} validation micro-batches, received {total}.')
     if group:
-        if eval_group_size > 1:
+        if eval_group_size > 1 and not grouped_packed_eval:
             logger.warning(f'Dropped {len(group)} trailing eval sample(s): a partial group of '
                            f'{consumed} batch(es) cannot fill the {eval_group_size}-micro-batch forward '
                            'that the megatron VPP schedule requires.')

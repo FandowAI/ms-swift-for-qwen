@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import copy
 from inspect import signature
 from twinkle.loss import GRPOLoss
+from twinkle.loss.channel import ChannelLoss
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Type
 
 from swift.dev.config.process import effective_temperature, policy_clip_range
@@ -98,7 +99,11 @@ def configure_loss(
     call_kwargs = {name: value for name, value in options.items() if accepts(name)}
     if accepts('reduction'):
         call_kwargs['reduction'] = reduction
-    model.set_loss(loss_cls(**call_kwargs))
+    loss = loss_cls(**call_kwargs)
+    if loss_cls is ChannelLoss:
+        # Channel metadata is per document. Megatron must unpack labels and scores before this loss.
+        loss.accepts_packed_sequences = False
+    model.set_loss(loss)
 
 
 def configure_embedding_loss(model: TrainableModel,

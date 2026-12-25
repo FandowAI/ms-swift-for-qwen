@@ -147,6 +147,21 @@ def test_epoch_tail_counts_actual_micro_steps_across_epochs():
     assert progress.micro_step == 10 and progress.global_step == 4
 
 
+def test_observation_decision_includes_epoch_end_stop():
+    progress = state()
+    decisions = []
+    progress.should_stop = lambda: progress.handler.control.should_training_stop
+    progress.handler.control.should_training_stop = False
+    progress.handler.on_epoch_end = lambda: setattr(progress.handler.control, 'should_training_stop', True)
+    fit_supervised(
+        progress, [[i] for i in range(5)],
+        TrainConfig(),
+        start_epoch=0,
+        update_step=lambda group: progress.record(),
+        finish_update=lambda: decisions.append((progress.global_step, progress.micro_step, progress.should_stop())))
+    assert decisions == [(1, 4, False), (2, 5, True)]
+
+
 @pytest.mark.parametrize('batch_sizes', [(2, 2, 2, 1), (1, 2, 1, 2), (1, 1, 1)])
 def test_supervised_counts_dataloader_batches_independently_of_sample_counts(batch_sizes):
     progress = state(max_steps=1)

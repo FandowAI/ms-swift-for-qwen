@@ -369,7 +369,9 @@ def _remote_task_head_kwargs(task_type: Optional[str], model_config: Optional['M
 def configure_remote_loss(model: Any,
                           train_config: 'TrainConfig',
                           task_type: Optional[str] = None,
-                          model_config: Optional['ModelConfig'] = None) -> None:
+                          model_config: Optional['ModelConfig'] = None,
+                          *,
+                          packed_megatron: bool = False) -> None:
     """Set the run's loss on the server model by NAME (the instance the local path passes
     cannot cross HTTP).
 
@@ -377,6 +379,8 @@ def configure_remote_loss(model: Any,
     resolves; a dev-registered class is exported into ``twinkle.loss`` by ``register_loss``.
     A server without the class (e.g. liger not installed there) fails at set_loss time, loudly.
     """
+    from twinkle.loss.channel import ChannelLoss
+
     from swift.dev.loss.configure import (DECISION_LOSS_TYPES, EMBEDDING_LOSS_TYPES, PROBLEM_TYPES, RERANKER_LOSS_TYPES,
                                           resolve_supervised_loss)
 
@@ -422,7 +426,11 @@ def configure_remote_loss(model: Any,
         name, builtin = train_config.loss or 'scoring', DECISION_LOSS_TYPES
     else:
         raise ValueError(f'--mode remote has no loss configuration for task_type={task_type!r}.')
-    model.set_loss(resolve_supervised_loss(name, builtin).__name__, **kwargs)
+    loss_cls = resolve_supervised_loss(name, builtin)
+    if packed_megatron and loss_cls is ChannelLoss:
+        raise ValueError('HTTP cannot verify server-side unpacking for packed Megatron ChannelLoss; '
+                         'use mode=local or ray.')
+    model.set_loss(loss_cls.__name__, **kwargs)
 
 
 class RemoteWeightSync:

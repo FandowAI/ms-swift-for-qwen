@@ -240,7 +240,10 @@ def _build_split_dataloader(dataset: Any,
                             device_mesh: Optional['DeviceMesh'] = None,
                             collate_fn: Optional[Callable] = None) -> Any:
     """Apply batch layout, sampler, worker, and collate options to one prepared Dataset."""
+    grouped_eval = is_val and train_config.eval_group_size is not None
     if dataset is None:
+        if grouped_eval:
+            raise ValueError('eval_group_size requires a validation dataset.')
         return None
     enc = dataset
     batch_size = (train_config.per_device_eval_batch_size if is_val else train_config.per_device_train_batch_size)
@@ -257,6 +260,24 @@ def _build_split_dataloader(dataset: Any,
         data_sharding = False
 
     global_batch_size, device_mesh = _twinkle_loader_layout(distributed_config, batch_size, device_mesh)
+    if grouped_eval:
+        from swift.dev.config.validate import check_eval_forward_size
+        from swift.dev.dataset.packing import PackingDataset
+
+        if not isinstance(enc, PackingDataset) or not len(enc):
+            raise ValueError('eval_group_size requires a non-empty map-style packing plan.')
+        group = train_config.eval_group_size
+        if train_config.eval_align_packs:
+            enc = enc.aligned_packs(global_batch_size * group)
+        batches, remainder = divmod(len(enc), global_batch_size)
+        # The native sampler cannot yield a batch narrower than DP, even with drop_last=False.
+        if remainder and (train_config.eval_iters == -1 or train_config.eval_iters > batches):
+            raise ValueError(f'{len(enc)} validation packs leave a partial DP batch of {remainder}. '
+                             'Use eval_align_packs with eval_iters=-1.')
+        if train_config.eval_iters > 0:
+            batches = min(batches, train_config.eval_iters)
+        if batches % group:
+            check_eval_forward_size(train_config, distributed_config, batches % group)
 
     from twinkle.dataloader import DataLoader
 
@@ -276,7 +297,7 @@ def _build_split_dataloader(dataset: Any,
         worker_kwargs['persistent_workers'] = dataset_config.dataloader_persistent_workers
         if dataset_config.dataloader_prefetch_factor is not None:
             worker_kwargs['prefetch_factor'] = dataset_config.dataloader_prefetch_factor
-    return DataLoader(
+    loader = DataLoader(
         enc,
         batch_size=global_batch_size,
         device_mesh=device_mesh,
@@ -287,7 +308,7 @@ def _build_split_dataloader(dataset: Any,
         # MapRetryDataset substitutes an unencodable row, seeded so every rank and every resume pick the
         # same replacement; strict (max_retries=0) stops the run on the first failure instead
         retry_seed=dataset_config.data_seed,
-        max_retries=0 if dataset_config.strict else 20,
+        max_retries=0 if dataset_config.strict or grouped_eval else 20,
         collate_fn=collate_fn or _identity_collate,
         shuffle=dl_shuffle and not dataset_config.streaming,
         drop_last=dataset_config.dataloader_drop_last or _drop_last(distributed_config),
@@ -295,6 +316,9 @@ def _build_split_dataloader(dataset: Any,
         pin_memory=dataset_config.dataloader_pin_memory,
         **worker_kwargs,
     )
+    if grouped_eval and (loader.device_mesh is None or loader.device_mesh.data_world_size != global_batch_size):
+        raise ValueError('Grouped packed validation requires the initialized Twinkle DP mesh on the local loader.')
+    return loader
 
 
 def _identity_collate(batch):

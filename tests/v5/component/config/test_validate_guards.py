@@ -704,6 +704,10 @@ def test_megatron_runtime_configs_refuse_megatron_only_options_on_the_hf_side():
               pipeline_model_parallel_size=2), True, 'which must be 0 or at least'),
         (dict(microbatch_group_size_per_vp_stage=2,
               gradient_accumulation_steps=4), dict(virtual_pipeline_model_parallel_size=2), True, None),
+        (dict(microbatch_group_size_per_vp_stage=4,
+              gradient_accumulation_steps=8), dict(parallel_spec='pp2vpp2'), True, None),
+        (dict(microbatch_group_size_per_vp_stage=4,
+              gradient_accumulation_steps=5), dict(parallel_spec='pp2vpp2'), True, 'which must be 0 or at least'),
     ],
 )
 def test_megatron_microbatch_schedule_refuses_inconsistent_plans(train, distributed, megatron, needle):

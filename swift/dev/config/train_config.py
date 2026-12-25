@@ -128,6 +128,10 @@ class TrainConfig(Config):
     # declared here. Tokens-per-step expressed directly; Megatron derives the accumulation count.
     global_batch_size: Optional[int] = None
     eval_iters: int = -1  # evaluation iterations per eval; -1 = the whole eval set
+    #: Independent packed validation micro-batches in one Megatron forward. None keeps the legacy schedule.
+    eval_group_size: Optional[int] = None
+    #: Split multi-document validation packs at row boundaries to fill the last DP group.
+    eval_align_packs: bool = False
     microbatch_group_size_per_vp_stage: Optional[int] = None  # None lets Megatron choose
 
     # === LR schedule (Megatron-only) ===

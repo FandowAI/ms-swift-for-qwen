@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from functools import partial
 from twinkle.processor.tasks import get_task_spec
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
@@ -116,6 +117,42 @@ def _build_offline_dataloader(configs: RecipeConfigs, template, sp_mesh, *, enco
     )
 
 
+def build_observation_dataloader(configs: RecipeConfigs, template, paths: list[str], eval_iters: int, group_size: int):
+    """Build just a cached validation split, using the supervised worker collator and loader layout."""
+    from swift.dev.config.validate import check_eval_grouping
+
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise ValueError('Observation data requires a non-empty list of cached_val_dataset paths.')
+    if (not isinstance(eval_iters, int) or isinstance(eval_iters, bool) or (eval_iters != -1 and eval_iters < 1)):
+        raise ValueError('Observation eval_iters must be -1 or a positive micro-batch count.')
+    dist, train = configs.distributed, configs.train
+    if template.task_type != 'causal_lm':
+        raise ValueError('Observation data requires a causal LM template.')
+    dataset = replace(
+        configs.dataset,
+        dataset=[],
+        val_dataset=[],
+        cached_dataset=[],
+        cached_val_dataset=paths,
+        custom_dataset_info=[],
+        split_dataset_ratio=0.)
+    train = replace(
+        train,
+        eval_iters=eval_iters,
+        eval_group_size=group_size,
+        eval_align_packs=train.eval_align_packs and eval_iters == -1)
+    check_eval_grouping(train, dist, dataset, configs.model, configs.rl, configs.megatron)
+    mesh = build_dp_mesh(dist, configs.template.sequence_parallel_size)
+    _, loader = _build_offline_dataloader(
+        replace(configs, dataset=dataset, train=train),
+        copy.copy(template),
+        mesh,
+        encode=True,
+        validate_raw=False,
+        row_transform=None)
+    return loader
+
+
 def build_offline_objects(
     configs: RecipeConfigs,
     *,
@@ -205,7 +242,16 @@ def build_offline_objects(
 
     def loss(model: TrainingModel) -> None:
         if remote and rl_config is None:
-            configure_remote_loss(model, train_config, task_type=task_type, model_config=model_config)
+            from swift.dev.processor.base import processor_cp_size
+
+            packed = (
+                configs.dataset.packing or template_config.padding_free or processor_cp_size(distributed_config) > 1)
+            configure_remote_loss(
+                model,
+                train_config,
+                task_type=task_type,
+                model_config=model_config,
+                packed_megatron=distributed_config.is_megatron and packed)
         else:
             configure_loss(model)
 

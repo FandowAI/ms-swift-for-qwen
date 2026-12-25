@@ -207,6 +207,16 @@ def test_virtual_pipeline_derivation(monkeypatch):
     with pytest.raises(ValueError, match='divisible by'):
         _derive_virtual_pipeline(distributed, True)
 
+    distributed = DistributedConfig(backend='megatron', parallel_spec='pp2vpp2', overlap_p2p_comm=True)
+    _derive_virtual_pipeline(distributed, True)
+    assert distributed.overlap_p2p_comm and not distributed.batch_p2p_comm
+    distributed.pipeline_model_parallel_layout = 'dummy-circle-4'
+    _derive_virtual_pipeline(distributed, True)
+    assert distributed.parallel_axes['vpp_size'] == 2
+    distributed.pipeline_model_parallel_layout = 'dummy-circle-8'
+    with pytest.raises(ValueError, match='conflicts with'):
+        _derive_virtual_pipeline(distributed, True)
+
 
 def test_grad_accum_dtype_derivation():
     """A megatron bf16 run with fp32 master grads accumulates in fp32; explicit or

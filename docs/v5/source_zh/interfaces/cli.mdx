@@ -361,7 +361,9 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - optimizer_offload_fraction: 卸载到主机的比例。默认为 1.0。
 - optimizer_cuda_graph: 用 CUDA graph 捕获优化器 step，要求形状不变。默认为 False。
 - global_batch_size: Megatron 每步的样本数，由此推导梯度累加步数；需要能被 `per_device_train_batch_size × DP` 整除。默认为 None。
-- eval_iters: 每次评估的迭代数。默认为-1，即整个验证集。
+- eval_iters: 每个 rank 每次验证的微批数上限，按分组前的微批计数。默认 `-1`，遍历整个验证集。
+- eval_group_size: 每次 `forward_only` 提交的独立预拼验证微批数。未设置时沿用原有调度（普通流水线为 1，VPP 为梯度累积步数）。显式设置正整数时，要求本地 Megatron、map-style 数据集、开启 packing 的因果语言模型 PT/SFT loss 验证，且 `per_device_eval_batch_size=1`。不足一组的尾批仍全部执行。VPP 下每次 forward 的微批数 `M` 必须满足 `PP <= N <= M`，且 `M % N` 为零或至少为 `PP`；`N` 是 `microbatch_group_size_per_vp_stage`，默认取 `PP`。组大小不合法或所选范围内存在不足 DP 宽度的批次会报错。较大的组可能增加峰值显存。
+- eval_align_packs: 默认 `false`。显式设置 `eval_group_size` 且 `eval_iters=-1` 时可开启，只在原有文档行边界拆分多文档验证包，补到 `DP × eval_group_size` 的最小整倍数。已对齐的计划和训练包保持原样。不会切分、复制、重排或丢弃文档；可拆边界不足会报错。例如 DP 为 2，`--eval_group_size 8` 使 382 包按 23 组 8 批和 1 组 7 批验证。加上 `--eval_align_packs true` 后，381 或 382 包拆为 384 包（每 rank 192 个微批、24 次调用），48 包保持不变。
 - microbatch_group_size_per_vp_stage: 虚拟流水线阶段内分组的 micro-batch 数。默认为 None，由 Megatron 选择。
 - lr_decay_style: Megatron 的学习率衰减方式，可选为 `constant`，`linear`，`cosine`，`inverse-square-root`，`WSD`。默认为 `cosine`；未显式传入时由 `lr_scheduler` 推导。
 - lr_decay_iters: 衰减的迭代数。默认为 None，即整个训练过程。
@@ -378,6 +380,8 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - router_aux_loss_coef: MoE 训练时 aux_loss 的权重。默认为 0.0。
 - enable_dft_loss: SFT 中是否使用 [DFT](https://arxiv.org/abs/2508.05629) loss。默认为 False。
 - enable_channel_loss: 启用 channel loss，按数据集的 channel 字段分组统计 loss（无该字段归为默认 channel），兼容 packing/padding_free/loss_scale。默认为 False。
+  - 本地和 Ray 监督配方为 Twinkle 内置 `ChannelLoss` 实例启用按文档还原。同一批内不要混用带 `channel` 和省略该字段的文档。开启 packing 或 padding_free 的 Megatron 暂不支持以 HTTP 方式配置内置 `ChannelLoss`。自定义 loss 保持原行为。与 Liger fused linear CE 互斥。
+  - Python：`model.add_metric(GroupedValidation, is_training=True, channels=names, packed=True, native_stats=True)` 按更新读取原生 loss 和 token 计数（CP=1，sum 归约，每个文档必须有明确的已注册 channel，每个微批至少有一个监督 token）。未出现的类别计数为 0，不支持 fallback 重命名。验证默认 `native_stats=False`，保留基于 token 分数的 packed 边界检查。
 - loss: 监督损失名称，预训练/SFT，embedding，reranker，decision 任务下生效；取各任务的内置名，或 `@register_loss` 注册的自定义 loss 名，内置名与自定义写法见 [插件](./plugins.mdx#loss)。默认为 None，使用各任务默认损失。
 - mrl_dims: embedding 训练的 [MRL](https://arxiv.org/abs/2205.13147) 维度配置，key 为截断的 embedding 维度，value 为 loss 权重，例如 `'{"32": 1.0, "64": 1.0, "128": 1.0}'`；超过 hidden_size 的 key 被忽略。仅在 `task_type='embedding'` 下生效。默认为 None。
 - acc_strategy: 训练和验证时计算 acc 的级别，可选为 `token`，`seq`。默认为 `token`。
@@ -400,6 +404,8 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - 🔥eval_strategy: 训练中评估策略。默认为 None，跟随 `save_strategy`；没有验证集时为 `no`。
 - 🔥eval_steps: 评估间隔，整数或 (0, 1) 内的比例。默认为 None，跟随 `save_steps`。
 - eval_on_start: 训练前先评估一次，确保评估流程正常。默认为 False。
+  - 仅 Python、本地 packed Megatron PT/SFT：覆盖 `SupervisedEvalCallback.observation_dataset()` 返回 `([缓存路径], eval_iters)`，用 `should_observe(step)` 选择额外观察步，在 `on_observation(metrics)` 接收结果。各 rank 的决定必须一致。独立 loader 沿用 worker 预拼和验证分组大小。正数上限按微批取前缀，不拆包对齐；`-1` 沿用全量对齐设置。
+  - 常规和末步验证优先。观察步不要同时设置 `control.should_evaluate`，该标记会请求常规验证。观察指标以 `observation_` 前缀记录，不参与选优、最佳保存，也不触发 `on_evaluate` 事件及其中的早停回调。
 - eval_delay: 跳过前多少 steps（或 epochs）的评估。默认为 0。
 - load_best_model_at_end: 训练结束时重新加载最优 checkpoint。默认为 False。
 - metric_for_best_model: 最优模型指标。默认为 None：`predict_with_generate` 为 False 时为 `loss`，否则为 `rouge-l`（GRPO 为 `reward`）。

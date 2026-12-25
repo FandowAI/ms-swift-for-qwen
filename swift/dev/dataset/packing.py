@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import multiprocessing as mp
 import torch.distributed as dist
+from copy import copy
 from itertools import chain
 from torch.utils.data import IterableDataset
 from tqdm import tqdm
@@ -101,6 +102,43 @@ class PackingDataset(SwiftDataset):
             obj_list = [(self.packed_idx, self.packed_length)]
             dist.broadcast_object_list(obj_list)
             self.packed_idx, self.packed_length = obj_list[0]
+
+    def aligned_packs(self, multiple: int) -> PackingDataset:
+        """Refine a shared validation plan without moving or duplicating any source row."""
+        if multiple < 1 or not self.packed_idx:
+            raise ValueError('Expected a positive alignment and a non-empty validation plan.')
+        needed = -len(self.packed_idx) % multiple
+        if not needed:
+            return self
+        # Prefer the fewest affected packs. All ranks have the same plan and stored row lengths.
+        cuts = {}
+        candidates = [i for i, pack in enumerate(self.packed_idx) if len(pack) > 1]
+        for i in sorted(candidates, key=lambda i: len(self.packed_idx[i]), reverse=True):
+            cuts[i] = min(needed, len(self.packed_idx[i]) - 1)
+            needed -= cuts[i]
+            if not needed:
+                break
+        if needed:
+            raise ValueError(f'Cannot align validation to {multiple} packs: insufficient document boundaries.')
+        lengths = self.lengths
+        packs, sizes = [], []
+        for i, (pack, size) in enumerate(zip(self.packed_idx, self.packed_length, strict=True)):
+            if i not in cuts:
+                packs.append(pack)
+                sizes.append(size)
+                continue
+            widths = [lengths[j] for j in pack]
+            if min(widths) <= 0 or sum(widths) != size:
+                raise ValueError('Stored document lengths disagree with the validation packing plan.')
+            end = len(pack) - cuts[i]
+            packs.append(pack[:end])
+            sizes.append(sum(widths[:end]))
+            packs.extend([j] for j in pack[end:])
+            sizes.extend(widths[end:])
+        # Share the backing rows but never change a plan already used by another loader.
+        aligned = copy(self)
+        aligned.packed_idx, aligned.packed_length = packs, sizes
+        return aligned
 
     def plan_packing(self, lengths: List[Any]) -> Tuple[List[List[int]], List[int]]:
         """Group every row index into packs, returning ``(packs, pack_lengths)``.

@@ -79,6 +79,7 @@ def validate_configs(
     _check_megatron_recompute(train_config, distributed_config, is_megatron)
     _check_megatron_microbatch_schedule(train_config, distributed_config, is_megatron)
     _check_eval_iters(train_config)
+    check_eval_grouping(train_config, distributed_config, dataset_config, model_config, rl_config, megatron_config)
     _check_decision_packing(model_config, template_config, dataset_config, is_megatron)
     _check_megatron_attn_backend(model_config, template_config, is_megatron)
     _check_attn_impl_availability(model_config)
@@ -2621,6 +2622,39 @@ def _check_eval_iters(train_config: 'TrainConfig') -> None:
     raise ValueError('TrainConfig.eval_iters must be -1 (evaluate the full dataset) or a positive batch count.')
 
 
+def check_eval_forward_size(train: 'TrainConfig', distributed: 'DistributedConfig', count: int) -> None:
+    """Check one actual validation forward against MCore's interleaved pipeline schedule."""
+    axes = distributed.parallel_axes
+    if (axes.get('vpp_size') or 1) <= 1:
+        return
+    pp = axes.get('pp_size') or 1
+    stage = train.microbatch_group_size_per_vp_stage or pp
+    if not pp <= stage <= count or 0 < count % stage < pp:
+        raise ValueError(f'Invalid VPP evaluation forward: {count} micro-batches, PP={pp}, '
+                         f'microbatch_group_size_per_vp_stage={stage}. Adjust eval_group_size, eval_iters '
+                         'or enable eval_align_packs for full validation.')
+
+
+def check_eval_grouping(train: 'TrainConfig', distributed: 'DistributedConfig', dataset: 'DatasetConfig',
+                        model: 'ModelConfig', rl: Optional['RLConfig'], megatron: Optional['MegatronConfig']) -> None:
+    """Validate the schedule shared by the regular and observation loaders."""
+    size = train.eval_group_size
+    if size is None and not train.eval_align_packs:
+        return
+    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+        raise ValueError('Set eval_group_size to a positive integer for grouped packed validation.')
+    if (not distributed.is_megatron or distributed.mode != 'local' or rl is not None
+            or model.task_type not in (None, 'causal_lm') or not dataset.packing or dataset.streaming
+            or train.predict_with_generate or train.eval_strategy == 'no' or train.per_device_eval_batch_size != 1):
+        raise ValueError('eval_group_size requires local Megatron packed map-style causal LM validation with '
+                         'per_device_eval_batch_size=1.')
+    if train.eval_align_packs and train.eval_iters != -1:
+        raise ValueError('eval_align_packs requires full validation (eval_iters=-1).')
+    if megatron and 'microbatch_group_size_per_vp_stage' in (megatron.megatron_extra_kwargs or {}):
+        raise ValueError('With eval_group_size, set microbatch_group_size_per_vp_stage on TrainConfig directly.')
+    check_eval_forward_size(train, distributed, size)
+
+
 def _check_megatron_microbatch_schedule(train_config: 'TrainConfig', distributed_config: 'DistributedConfig',
                                         is_megatron: bool) -> None:
     """Validate the VPP micro-batch group against the loop's actual micro-batch count."""
@@ -2630,14 +2664,14 @@ def _check_megatron_microbatch_schedule(train_config: 'TrainConfig', distributed
     if not is_megatron:
         raise ValueError('microbatch_group_size_per_vp_stage is only implemented by the megatron backend.')
 
-    vpp = distributed_config.virtual_pipeline_model_parallel_size
-    if vpp is None:
+    axes = distributed_config.parallel_axes
+    if (axes.get('vpp_size') or 1) <= 1:
         raise ValueError('microbatch_group_size_per_vp_stage requires virtual_pipeline_model_parallel_size or '
                          'pipeline_model_parallel_layout; a non-interleaved pipeline does not consume this option.')
     if group <= 0:
         raise ValueError('microbatch_group_size_per_vp_stage must be > 0.')
 
-    pp = distributed_config.pipeline_model_parallel_size
+    pp = axes.get('pp_size') or 1
     num_microbatches = train_config.gradient_accumulation_steps
     if group < pp or group > num_microbatches:
         raise ValueError(f'microbatch_group_size_per_vp_stage={group} must be in '
