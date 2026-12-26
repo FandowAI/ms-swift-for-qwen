@@ -67,6 +67,50 @@ def test_the_transformers_fsdp_knob_is_untouched_by_this_check():
     _validate(backend='hf', fsdp='full_shard')
 
 
+@pytest.mark.parametrize('change', [
+    dict(ddp_bucket_size=0),
+    dict(ddp_bucket_size=-1),
+    dict(ddp_bucket_size=True),
+    dict(ddp_bucket_size=1.5),
+    dict(overlap_grad_reduce=False),
+    dict(use_megatron_fsdp=True),
+    dict(parallel_spec='dp1'),
+    dict(backend='hf'),
+])
+def test_megatron_ddp_bucket_size_rejects_ignored_or_invalid_values(change):
+    from swift.dev.config import DistributedConfig, validate_configs
+
+    configs = _configs()
+    options = dict(backend='megatron', parallel_spec='dp2', ddp_bucket_size=16000000)
+    if change.get('backend') != 'hf':
+        options['overlap_grad_reduce'] = True
+    configs['distributed_config'] = DistributedConfig(**{**options, **change})
+    with pytest.raises(ValueError, match='ddp_bucket_size'):
+        validate_configs(**configs)
+
+
+@pytest.mark.parametrize('size', [None, 16000000, 80000000])
+def test_megatron_ddp_bucket_size_reaches_native_config_in_elements(size, tmp_path):
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from unittest.mock import MagicMock, patch
+
+    from swift.dev.builder.model import build_model
+    from swift.dev.config import DistributedConfig, ModelConfig, validate_configs
+
+    configs = _configs()
+    distributed = DistributedConfig(
+        backend='megatron', mode='local', parallel_spec='dp2', overlap_grad_reduce=True, ddp_bucket_size=size)
+    configs['distributed_config'] = distributed
+    validate_configs(**configs)
+    with patch('swift.dev.builder.model._resolve_model_loader', return_value=None), \
+            patch('swift.dev.builder.model._build_hf_config', return_value=MagicMock()), \
+            patch('twinkle.model.megatron.MegatronModel') as model:
+        build_model(ModelConfig(model=str(tmp_path), attn_impl='fused'), distributed)
+    kwargs = model.call_args.kwargs['ddp_config']
+    assert ('bucket_size' in kwargs) == (size is not None)
+    assert DistributedDataParallelConfig(**kwargs).bucket_size == size
+
+
 # === Builder forwarding: dev config -> the ddp_config dict twinkle reads ===
 
 

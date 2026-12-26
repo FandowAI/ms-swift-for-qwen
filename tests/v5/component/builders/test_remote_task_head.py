@@ -166,6 +166,22 @@ def test_native_channel_stat_errors_are_deferred_to_calculate(bad):
         metric.calculate()
 
 
+def test_grouped_cp_requires_explicit_replicated_packed_statistics():
+    from types import SimpleNamespace
+
+    from swift.dev.metric.grouped_validation import GroupedValidation
+
+    mesh = SimpleNamespace(cp_world_size=2, dp_world_size=1, pp_world_size=1, vpp_size=None)
+    with pytest.raises(ValueError, match='replicated_cp'):
+        GroupedValidation(mesh, None, channels=['a'], packed=True)
+    with pytest.raises(ValueError, match='replicated_cp'):
+        GroupedValidation(mesh, None, channels=['a'], replicated_cp=True)
+    for change in (dict(cp_world_size=1), dict(dp_world_size=2), dict(vpp_size=2)):
+        invalid = SimpleNamespace(**{**vars(mesh), **change})
+        with pytest.raises(ValueError, match='replicated_cp'):
+            GroupedValidation(invalid, None, channels=['a'], packed=True, replicated_cp=True)
+
+
 def test_head_kwargs_build_the_server_side_head():
     assert _remote_task_head_kwargs('embedding', _model('embedding')) == {}
     assert _remote_task_head_kwargs('generative_reranker', _model('generative_reranker')) == {}

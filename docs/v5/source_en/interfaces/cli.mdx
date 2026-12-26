@@ -342,12 +342,12 @@ These arguments act on encoding and are not sampler configuration. See [Template
 - muon_split_qkv: orthogonalize q/k/v separately. Default: True. Megatron only.
 - muon_use_nesterov: whether to use Nesterov momentum. Default: False.
 - muon_scale_mode: scaling mode of Muon. Options are `spectral`, `unit_rms_norm`, `shape_scaling`. Default: `spectral`.
-- muon_fp32_matmul_prec: precision of the Newton-Schulz matmul. Options are `low`, `medium`, `high`. Default: `medium`. Megatron only.
+- muon_fp32_matmul_prec: precision of Newton-Schulz matrix multiplications. Both `muon` and `dist_muon` accept `highest`, `high`, and `medium` independently of the scalar optimizer. `torch_dtype` sets the model precision separately. Neither supports FP16, and `dist_muon` requires BF16. Default: `medium`. Megatron only.
 - muon_coefficient_type: coefficient type of Newton-Schulz. Default: `quintic`.
 - muon_num_ns_steps: number of Newton-Schulz iterations. The larger, the more precise the orthogonalization. Default: 5.
 - muon_tp_mode: TP mode of Muon. Options are `blockwise` (depends on the TP width), `duplicated`, `distributed`. Default: `blockwise`. Megatron only.
 - muon_extra_scale_factor: extra scaling coefficient of Muon. Default: 1.0.
-- muon_scalar_optimizer: optimizer that handles the parameters muon does not cover (scalars, bias, norm). Default: `adam`.
+- muon_scalar_optimizer: optimizer for parameters outside Muon. Default: `adam`. Set `use_distributed_optimizer=false` explicitly for Megatron's `dist_muon`. With `adam`, non-matrix parameters and weights tagged as embeddings or output projections use `adam_beta1`, `adam_beta2`, and `adam_epsilon`. Both betas must be in `[0, 1)` and epsilon must be finite and positive.
 - qk_clip_enabled: [v5] whether to enable QK-Clip (scale the Q/K weights when the attention logit peak exceeds tau, Kimi K2). Default: False. Do not enable it casually on pretrained models. A small tau damages Q/K.
 - qk_clip_tau: [v5] upper bound of the attention logit. Default: 10000.0.
 - sgd_momentum: momentum for `optimizer=sgd`. Default: 0.9.
@@ -382,6 +382,7 @@ These arguments act on encoding and are not sampler configuration. See [Template
 - enable_channel_loss: enable channel loss. Loss is aggregated by the channel field of the dataset (rows without that field fall into the default channel). Compatible with packing/padding_free/loss_scale. Default: False.
   - Local and Ray supervised recipes configure the built-in Twinkle `ChannelLoss` instance to unpack documents before computing channel statistics. Avoid mixing rows with and without a `channel` field in one batch. Packed or padding-free Megatron cannot currently configure this built-in loss over HTTP. Custom loss classes retain their own contract. Fused Liger linear CE is incompatible.
   - Python: `model.add_metric(GroupedValidation, is_training=True, channels=names, packed=True, native_stats=True)` consumes native sums and token counts for each update (CP=1, sum reduction, one registered channel per document, at least one supervised token per micro-batch). Absent channels have zero tokens. Native statistics cannot rename channels via a fallback. Validation defaults to `native_stats=False` and checks packed boundaries against token scores.
+  - For packed Megatron CP=2, DP=1 without virtual pipeline stages, pass `replicated_cp=True` only when every last-stage TP/CP rank already has the complete sequence statistics. The metric checks that the replicas agree and counts one copy. Local sequence shards are unsupported.
 - loss: supervised loss name. Effective for pretraining/SFT, embedding, reranker, and decision tasks. Takes the built-in name of each task or a custom loss name registered with `@register_loss`. For built-in names and how to write custom ones see [Plugins](./plugins.mdx#loss). Default: None, which uses the default loss of each task.
 - mrl_dims: [MRL](https://arxiv.org/abs/2205.13147) dimension configuration for embedding training. Keys are truncated embedding dimensions and values are loss weights, for example `'{"32": 1.0, "64": 1.0, "128": 1.0}'`. Keys above hidden_size are ignored. Effective only with `task_type='embedding'`. Default: None.
 - acc_strategy: level at which acc is computed during training and validation. Options are `token`, `seq`. Default: `token`.
@@ -439,7 +440,7 @@ These arguments act on encoding and are not sampler configuration. See [Template
 - ddp_timeout: collective communication timeout (transformers backend), in seconds. Default: None.
 - ddp_find_unused_parameters: Default: None.
 - ddp_broadcast_buffers: broadcast buffers from rank 0 at every forward. Turning it off when there are no buffers can raise throughput. Default: None.
-- ddp_bucket_cap_mb: bucket size for all-reduce. The larger, the better the communication overlap, but the first reduction comes later. Default: None.
+- ddp_bucket_cap_mb: Transformers DDP bucket size in MiB. Larger buckets delay the first reduction and reduce the number of collectives. Default: None.
 - ddp_static_graph: fixed reduction order. Faster, but errors when the parameter set changes every step. Default: None.
 - local_rank: rank of this process, set by the launcher. Default: -1.
 - tensor_model_parallel_size: Megatron TP size. Default: 1.
@@ -464,8 +465,9 @@ These arguments act on encoding and are not sampler configuration. See [Template
 - account_for_embedding_in_pipeline_split: count the embedding as one layer when splitting. Default: False.
 - account_for_loss_in_pipeline_split: count the loss as one layer when splitting. Default: False.
 - overlap_grad_reduce: overlap gradient reduction with the backward. Rejected with `optimizer=muon`, accepted with `dist_muon`. Default: False.
-- overlap_param_gather: overlap parameter gather with the forward. Default: False.
-- overlap_param_gather_with_optimizer_step: overlap parameter gather with the optimizer step. Requires `overlap_param_gather`. Default: False.
+- ddp_bucket_size: Approximate Megatron DDP bucket size per buffer, in **elements**. Requires multiple workers, `overlap_grad_reduce=true` and `use_megatron_fsdp=false`. A positive integer overrides the Megatron default. Actual communication depends on parameter layout and the corresponding data-parallel group. Megatron disables bucketing on later pipeline stages. Default: None.
+- overlap_param_gather: overlap parameter gathering with the next forward pass. Megatron DDP needs a distributed optimizer or `dist_muon`. Since weights may still be incomplete at save time, DDP training requires local full-parameter supervised execution, `save_strategy=no`, `save_safetensors=false`, no resume, and a native checkpoint I/O implementation declaring `no_save=True` that suppresses every save, including the final export. The CLI alone cannot disable that export. Default: False.
+- overlap_param_gather_with_optimizer_step: overlap parameter gather with the optimizer step. Requires `overlap_param_gather` and at least two virtual pipeline stages (VPP). Unsupported with `dist_muon`. Default: False.
 - overlap_p2p_comm: overlap pipeline p2p communication. Default: True.
 - batch_p2p_comm: merge the sends and receives of the pipeline into one call. Default: None, which takes the Megatron default.
 - align_grad_reduce: align buckets so that every rank reduces at the same offset. Otherwise communication no longer overlaps. Default: True.

@@ -38,6 +38,128 @@ def _configure(**cfg_kwargs):
     return model.calls
 
 
+@pytest.mark.parametrize('precision', ['medium', 'high', 'highest'])
+def test_dist_muon_adam_options_reach_megatron(precision):
+    from swift.dev.builder.optimizer import configure_optimizer
+    from swift.dev.cli.sft import parse_sft_configs
+    from swift.dev.config import process_and_validate_configs
+
+    configs = parse_sft_configs([
+        '--model',
+        'm',
+        '--dataset',
+        'd',
+        '--load_args',
+        'false',
+        '--backend',
+        'megatron',
+        '--mode',
+        'local',
+        '--optimizer',
+        'dist_muon',
+        '--use_distributed_optimizer',
+        'false',
+        '--muon_scalar_optimizer',
+        'adam',
+        '--muon_fp32_matmul_prec',
+        precision,
+        '--adam_beta1',
+        '0.81',
+        '--adam_beta2',
+        '0.97',
+        '--adam_epsilon',
+        '2e-6',
+    ])
+    process_and_validate_configs(configs, resolve_model=False, create_output_dir=False)
+    model = _recording_megatron_model()
+    configure_optimizer(
+        model, configs['train_config'], num_training_steps=10, distributed_config=configs['distributed_config'])
+    name, kwargs = model.calls['optimizer']
+    assert name == 'MegatronOptimizer'
+    assert (kwargs['optimizer'], kwargs['muon_scalar_optimizer']) == ('dist_muon', 'adam')
+    assert kwargs['muon_fp32_matmul_prec'] == precision
+    assert (kwargs['adam_beta1'], kwargs['adam_beta2'], kwargs['adam_eps']) == (0.81, 0.97, 2e-6)
+
+
+@pytest.mark.parametrize('optimizer', ['adam', 'dist_muon'])
+def test_megatron_parameter_gather_matches_ddp(optimizer):
+    from types import SimpleNamespace
+
+    from swift.dev.builder.optimizer import configure_optimizer
+    from swift.dev.cli.sft import parse_sft_configs
+    from swift.dev.config import process_and_validate_configs
+
+    args = [
+        '--model', 'm', '--dataset', 'd', '--load_args', 'false', '--backend', 'megatron', '--mode', 'local',
+        '--optimizer', optimizer, '--use_distributed_optimizer',
+        str(optimizer == 'adam').lower(), '--parallel_spec', 'dp2', '--overlap_grad_reduce', 'true',
+        '--ddp_bucket_size', '16000000', '--overlap_param_gather', 'true'
+    ]
+    for strategy in ('steps', 'no'):
+        configs = parse_sft_configs(args + ['--save_strategy', strategy])
+        with pytest.raises(ValueError, match='overlap_param_gather'):
+            process_and_validate_configs(configs, resolve_model=False, create_output_dir=False)
+    args += ['--save_strategy', 'no', '--save_safetensors', 'false', '--tuner_type', 'full']
+    io = SimpleNamespace(validate=lambda *args: None)
+    with pytest.raises(ValueError, match='overlap_param_gather'):
+        process_and_validate_configs(
+            parse_sft_configs(args), resolve_model=False, create_output_dir=False, checkpoint_io=io)
+    io.no_save = True
+    configs = parse_sft_configs(args)
+    process_and_validate_configs(configs, resolve_model=False, create_output_dir=False, checkpoint_io=io)
+    distributed = configs['distributed_config']
+    assert distributed.ddp_bucket_size == 16000000 and distributed.overlap_param_gather
+    model = _recording_megatron_model()
+    configure_optimizer(model, configs['train_config'], num_training_steps=10, distributed_config=distributed)
+    assert model.calls['optimizer'][1]['overlap_param_gather'] is True
+
+    args += ['--overlap_param_gather_with_optimizer_step', 'true']
+    with pytest.raises(ValueError, match='overlap_param_gather_with_optimizer_step'):
+        process_and_validate_configs(
+            parse_sft_configs(args), resolve_model=False, create_output_dir=False, checkpoint_io=io)
+    args[args.index('dp2')] = 'dp2pp2vpp2'
+    configs = parse_sft_configs(args + ['--gradient_accumulation_steps', '4'])
+    if optimizer == 'dist_muon':
+        with pytest.raises(ValueError, match='dist_muon does not support'):
+            process_and_validate_configs(configs, resolve_model=False, create_output_dir=False, checkpoint_io=io)
+    else:
+        process_and_validate_configs(configs, resolve_model=False, create_output_dir=False, checkpoint_io=io)
+        model = _recording_megatron_model()
+        configure_optimizer(
+            model, configs['train_config'], num_training_steps=10, distributed_config=configs['distributed_config'])
+        assert model.calls['optimizer'][1]['overlap_param_gather_with_optimizer_step'] is True
+
+
+@pytest.mark.parametrize('optimizer,dtype', [('muon', 'float16'), ('dist_muon', 'float16'), ('dist_muon', 'float32')])
+def test_megatron_muon_unsupported_precision(optimizer, dtype):
+    from swift.dev.cli.sft import parse_sft_configs
+    from swift.dev.config import process_and_validate_configs
+
+    configs = parse_sft_configs([
+        '--model', 'm', '--dataset', 'd', '--load_args', 'false', '--backend', 'megatron', '--mode', 'local',
+        '--optimizer', optimizer, '--use_distributed_optimizer', 'false', '--torch_dtype', dtype
+    ])
+    with pytest.raises(ValueError, match='Muon.*precision'):
+        process_and_validate_configs(configs, resolve_model=False, create_output_dir=False)
+
+
+@pytest.mark.parametrize('optimizer', ['adam', 'sgd'])
+def test_parameter_gather_requires_sharded_parameters(optimizer):
+    from swift.dev.cli.sft import parse_sft_configs
+    from swift.dev.config import process_and_validate_configs
+
+    args = [
+        '--model', 'm', '--dataset', 'd', '--load_args', 'false', '--backend', 'megatron', '--mode', 'local',
+        '--optimizer', optimizer, '--parallel_spec', 'dp2', '--overlap_grad_reduce', 'true'
+    ]
+    with pytest.raises(ValueError, match='requires a distributed optimizer'):
+        configs = parse_sft_configs(args + ['--use_distributed_optimizer', 'false', '--overlap_param_gather', 'true'])
+        process_and_validate_configs(configs, resolve_model=False, create_output_dir=False)
+    with pytest.raises(ValueError, match='requires overlap_param_gather=True'):
+        configs = parse_sft_configs(args + ['--overlap_param_gather_with_optimizer_step', 'true'])
+        process_and_validate_configs(configs, resolve_model=False, create_output_dir=False)
+
+
 def test_megatron_forwards_weight_decay_clip_grad_and_decay_style():
     calls = _configure(learning_rate=3e-5, weight_decay=0.123, clip_grad=0.456, lr_scheduler='linear', warmup_ratio=0.1)
 

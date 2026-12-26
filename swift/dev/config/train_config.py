@@ -90,7 +90,7 @@ class TrainConfig(Config):
     muon_use_nesterov: bool = False
     muon_scale_mode: Literal['spectral', 'unit_rms_norm', 'shape_scaling'] = 'spectral'
     # Precision of the Newton-Schulz matmuls, not of the weights. Megatron-only.
-    muon_fp32_matmul_prec: Literal['low', 'medium', 'high'] = 'medium'
+    muon_fp32_matmul_prec: Literal['medium', 'high', 'highest'] = 'medium'
     muon_coefficient_type: str = 'quintic'
     muon_num_ns_steps: int = 5  # Newton-Schulz iterations; closer orthogonalisation at linear cost
     # 'blockwise' depends on the TP width, the other two do not. Megatron-only.

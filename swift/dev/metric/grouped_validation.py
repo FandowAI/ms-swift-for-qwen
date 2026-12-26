@@ -121,8 +121,20 @@ def _native_stats(batches, outputs, channels):
 class GroupedValidation(Metric):
     """Reduce once per evaluation or update over DP, then share the last stage's result over PP."""
 
-    def __init__(self, device_mesh, process_group, *, channels, packed=False, fallback=None, native_stats=False):
+    def __init__(self,
+                 device_mesh,
+                 process_group,
+                 *,
+                 channels,
+                 packed=False,
+                 fallback=None,
+                 native_stats=False,
+                 replicated_cp=False):
         super().__init__(device_mesh, process_group)
+        if replicated_cp is not False and (replicated_cp is not True or device_mesh is None
+                                           or device_mesh.cp_world_size != 2 or not packed
+                                           or device_mesh.dp_world_size != 1 or (device_mesh.vpp_size or 1) > 1):
+            raise ValueError('replicated_cp requires packed CP2, DP1 and no VPP')
         if (not channels or len(set(channels)) != len(channels) or 'total' in channels
                 or (fallback is not None and fallback not in channels)):
             raise ValueError('Expected distinct validation channels excluding total, and a registered fallback')
@@ -136,9 +148,20 @@ class GroupedValidation(Metric):
         self.fallback = fallback
         self.native_stats = native_stats
         self.pipeline = None
+        self.replicas = None
         if device_mesh is not None:
             if device_mesh.cp_world_size > 1:
-                raise ValueError('Grouped validation requires CP=1')
+                if not replicated_cp:
+                    raise ValueError('Grouped validation requires CP=1 unless replicated_cp is explicitly enabled')
+                from megatron.core import parallel_state as mpu
+
+                self.replicas = mpu.get_tensor_and_context_parallel_group()
+                if (mpu.get_context_parallel_world_size() != device_mesh.cp_world_size
+                        or mpu.get_pipeline_model_parallel_world_size() != (device_mesh.pp_world_size or 1)
+                        or mpu.get_data_parallel_world_size() != 1
+                        or self.replicas.size() != device_mesh.cp_world_size * (device_mesh.tp_world_size or 1)
+                        or (process_group is not None and process_group.size() != 1)):
+                    raise ValueError('Grouped CP validation requires matching Megatron groups and pure DP metrics')
             if device_mesh.dp_world_size > 1 and process_group is None:
                 raise ValueError('Missing validation DP group')
             if device_mesh.pp_world_size > 1:
@@ -184,16 +207,25 @@ class GroupedValidation(Metric):
         stats, error = self.stats, self.error
         self.reset()
         if stats is None:
-            group = self.pipeline if self.pipeline is not None else self.process_group
+            group = self.pipeline if self.pipeline is not None else self.replicas or self.process_group
             device = 'cuda' if group is not None and dist.get_backend(group) == 'nccl' else 'cpu'
             stats = torch.zeros((len(self.channels) + 1, 2), device=device, dtype=torch.float64)
         if error:
             stats[-1, 0] = math.nan
         if self.pipeline is None or dist.get_rank() == self.source:
-            if self.process_group is not None:
+            if self.replicas is not None:
+                # Last-stage CE already sees every token. Compare replicas and publish a single copy.
+                peers = stats.new_empty((self.replicas.size(), *stats.shape))
+                dist.all_gather(list(peers.unbind()), stats, group=self.replicas)
+                stats = peers[0]
+                agree = (peers[..., 1] == stats[:, 1]).all() & torch.isclose(
+                    peers[..., 0], stats[:, 0], atol=1e-5, rtol=1e-6).all()
+                stats[-1, 0].masked_fill_(~agree, math.nan)
+            elif self.process_group is not None:
                 dist.all_reduce(stats, group=self.process_group)
         if self.pipeline is not None:
             dist.broadcast(stats, src=self.source, group=self.pipeline)
+        stats = stats.cpu()
         if (not torch.isfinite(stats).all() or stats[-1, 1] <= 0
                 or not torch.allclose(stats[:-1].sum(0), stats[-1], rtol=1e-10, atol=1e-7)):
             raise ValueError(error or 'Invalid grouped validation or no loss tokens')

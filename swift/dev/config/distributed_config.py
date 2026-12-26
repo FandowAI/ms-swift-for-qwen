@@ -277,3 +277,5 @@ class DistributedConfig(Config):
     tp_comm_overlap: bool = False
     # Warm-up collective on every NCCL communicator so the first real step pays no setup cost.
     nccl_comm_warmup: bool = False
+    #: Megatron DDP gradient bucket target in elements. None keeps the native default.
+    ddp_bucket_size: Optional[int] = None

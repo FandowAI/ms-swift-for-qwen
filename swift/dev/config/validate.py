@@ -1857,6 +1857,9 @@ def _check_muon(train_config: 'TrainConfig', distributed_config: 'DistributedCon
                     'update from the whole parameter, which an overlapped reduce/gather has not finished '
                     f"assembling. Use optimizer='dist_muon', which is sharded, or set {attr}=False.")
 
+    if train_config.optimizer == 'dist_muon' and distributed_config.overlap_param_gather_with_optimizer_step:
+        raise ValueError('dist_muon does not support overlap_param_gather_with_optimizer_step.')
+
     if distributed_config.use_distributed_optimizer:
         raise ValueError(f'TrainConfig.optimizer={train_config.optimizer!r} does not support '
                          'DistributedConfig.use_distributed_optimizer=True; muon maintains its own state layout. '
@@ -2760,10 +2763,21 @@ def _check_optimizer_specific_fields(train_config: 'TrainConfig') -> None:
             raise ValueError(f'Muon optimizer fields require optimizer="muon" or "dist_muon": {invalid}.')
     if train_config.optimizer != 'sgd' and changed('sgd_momentum'):
         raise ValueError('sgd_momentum only applies when optimizer="sgd".')
-    if train_config.optimizer != 'adam':
+    if (train_config.optimizer in ('muon', 'dist_muon')
+            and train_config.muon_fp32_matmul_prec not in ('highest', 'high', 'medium')):
+        raise ValueError('Muon requires a supported torch float32 matmul precision: highest, high or medium.')
+    # MCore builds a separate optimizer for non-matrices and embedding/output weights.
+    if train_config.optimizer == 'dist_muon' and train_config.muon_scalar_optimizer == 'adam':
+        import math
+
+        if not (0 <= train_config.adam_beta1 < 1 and 0 <= train_config.adam_beta2 < 1
+                and math.isfinite(train_config.adam_epsilon) and train_config.adam_epsilon > 0):
+            raise ValueError('dist_muon with Adam requires betas in [0, 1) and finite positive adam_epsilon.')
+    elif train_config.optimizer != 'adam':
         invalid = [name for name in ('adam_beta1', 'adam_beta2', 'adam_epsilon') if changed(name)]
         if invalid:
-            raise ValueError(f'Adam optimizer fields only apply when optimizer="adam": {invalid}.')
+            raise ValueError(
+                f'Adam optimizer fields only apply when optimizer="adam" or dist_muon uses Adam: {invalid}.')
 
     precision_fields = ('main_params_dtype', 'main_grads_dtype', 'exp_avg_dtype', 'exp_avg_sq_dtype')
     if not train_config.use_precision_aware_optimizer:
@@ -2848,6 +2862,7 @@ _MEGATRON_ONLY = (
     ('distributed_config', 'account_for_embedding_in_pipeline_split', False),
     ('distributed_config', 'account_for_loss_in_pipeline_split', False),
     ('distributed_config', 'overlap_grad_reduce', False),
+    ('distributed_config', 'ddp_bucket_size', None),
     ('distributed_config', 'overlap_param_gather', False),
     ('distributed_config', 'overlap_param_gather_with_optimizer_step', False),
     ('distributed_config', 'overlap_p2p_comm', True),
@@ -2949,6 +2964,29 @@ def _check_backend_specific(
         raise ValueError(f'{attr}={value!r} is only implemented by the {right_backend} backend, but {hint}. '
                          f'Remove it, or switch DistributedConfig.backend.')
 
+    if is_megatron and train_config.optimizer in ('muon', 'dist_muon'):
+        from swift.dev.utils.naming import mixed_precision_for
+
+        precision = mixed_precision_for(model_config.torch_dtype)
+        if precision == 'fp16' or (train_config.optimizer == 'dist_muon' and precision != 'bf16'):
+            raise ValueError('Megatron Muon does not support fp16 precision, and dist_muon requires bf16.')
+    bucket = distributed_config.ddp_bucket_size
+    if bucket is not None:
+        if type(bucket) is not int or bucket <= 0:
+            raise ValueError('ddp_bucket_size must be a positive integer number of elements.')
+        if (not distributed_config.overlap_grad_reduce or distributed_config.use_megatron_fsdp
+                or (distributed_config.world_size or 1) <= 1):
+            raise ValueError('ddp_bucket_size requires multi-worker Megatron DDP with overlap_grad_reduce=True.')
+    if distributed_config.overlap_param_gather_with_optimizer_step:
+        if not distributed_config.overlap_param_gather:
+            raise ValueError('overlap_param_gather_with_optimizer_step requires overlap_param_gather=True.')
+        # MCore splits the first chunk and the remaining chunks into two optimizer groups.
+        if (distributed_config.parallel_axes.get('vpp_size') or 1) <= 1:
+            raise ValueError('overlap_param_gather_with_optimizer_step requires multiple virtual pipeline stages.')
+    if (distributed_config.overlap_param_gather and not distributed_config.use_distributed_optimizer
+            and train_config.optimizer not in ('muon', 'dist_muon')):
+        raise ValueError('overlap_param_gather requires a distributed optimizer or dist_muon.')
+
 
 def _check_selective_recompute(distributed_config: 'DistributedConfig', is_megatron: bool) -> None:
     """'selective' recompute chooses WHAT to recompute; recompute_method chooses HOW MUCH of 'full'.
@@ -3044,6 +3082,13 @@ def _check_checkpoint_runtime(
     checkpoint_io: Optional[Any] = None,
 ) -> None:
     """Reject checkpoint semantics that the selected loop/backend cannot honor."""
+    # DDP defers parameter gathers until forward. Even save_strategy='no' normally exports final weights.
+    if (training and is_megatron and distributed_config.overlap_param_gather
+            and not distributed_config.use_megatron_fsdp):
+        if (checkpoint_config is None or checkpoint_config.save_strategy != 'no'
+                or checkpoint_config.resume_from_checkpoint or getattr(checkpoint_io, 'no_save', False) is not True):
+            raise ValueError('overlap_param_gather defers full weights until the next forward. Use local no-save '
+                             'checkpoint I/O and save_strategy="no" without resume, or disable overlap_param_gather.')
     if not training or checkpoint_config is None:
         return
     from .process import normalize_advantage_estimator

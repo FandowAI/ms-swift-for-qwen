@@ -207,6 +207,7 @@ def configure_optimizer(model: TrainableModel,
             optimizer_cpu_offload=cfg.optimizer_cpu_offload,
             optimizer_offload_fraction=cfg.optimizer_offload_fraction,
             optimizer_cuda_graph=cfg.optimizer_cuda_graph,
+            overlap_param_gather=distributed_config.overlap_param_gather,
             overlap_param_gather_with_optimizer_step=bool(
                 distributed_config and distributed_config.overlap_param_gather_with_optimizer_step),
             apply_wd_to_qk_layernorm=cfg.apply_wd_to_qk_layernorm,

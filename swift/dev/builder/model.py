@@ -1892,6 +1892,8 @@ def _build_megatron_model(
         'align_param_gather': distributed_config.align_param_gather,
         'data_parallel_sharding_strategy': distributed_config.data_parallel_sharding_strategy,
     }
+    if distributed_config.ddp_bucket_size is not None:
+        ddp_config['bucket_size'] = distributed_config.ddp_bucket_size
     if distributed_config.use_megatron_fsdp:
         ddp_config['use_megatron_fsdp'] = True
     extra_kwargs['ddp_config'] = ddp_config

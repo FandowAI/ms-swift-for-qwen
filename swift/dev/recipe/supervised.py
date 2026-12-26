@@ -30,7 +30,7 @@ def _is_vpp_megatron(distributed_config: 'DistributedConfig') -> bool:
     return distributed_config.is_megatron and (distributed_config.parallel_axes.get('vpp_size') or 1) > 1
 
 
-def _probe_batch_identity(global_step: int, samples: list) -> None:
+def _probe_batch_identity(global_step: int, samples: list, callback: Optional[SupervisedEvalCallback] = None) -> None:
     """Record which data one update consumed, so a resume can be compared against its source run.
 
     Gated by ``SWIFT_BATCH_IDENTITY_PROBE`` (a path prefix). Equal digests with unequal loss
@@ -44,6 +44,8 @@ def _probe_batch_identity(global_step: int, samples: list) -> None:
     prefix = os.environ.get('SWIFT_BATCH_IDENTITY_PROBE')
     if not prefix:
         return
+    if callback is not None:
+        samples = callback.identity_samples(samples)
     import torch
 
     def digest(value) -> str:
@@ -151,6 +153,14 @@ class SupervisedEvalCallback(TrainCallback):
 
     def configure_model(self, model: TrainingModel, *, total_steps: int) -> None:
         """Configure worker components via the model's public API before the first update."""
+
+    def prepare_loaders(self, state: StepState, train: DataLoader, validation: Optional[DataLoader], *,
+                        observation: Optional[DataLoader]) -> None:
+        """Inspect loader plans before the first iterator is opened."""
+
+    def identity_samples(self, samples: list) -> list:
+        """Select logical inputs for the optional identity probe without altering the training batch."""
+        return samples
 
     def observation_dataset(self) -> Optional[tuple[list[str], int]]:
         """Optionally return (cached validation paths, eval_iters) once, on every rank."""
@@ -503,6 +513,9 @@ def run_supervised(
         eval_callback=eval_callback,
     )
     evaluation.prepare_observation(configs, cluster.template)
+    if eval_callback is not None:
+        observation = evaluation.observation[0] if evaluation.observation is not None else None
+        eval_callback.prepare_loaders(state, dataloader, evaluation.eval_dataloader, observation=observation)
     evaluate = evaluation.evaluate
     requests = []
 
@@ -522,7 +535,7 @@ def run_supervised(
         """Submit one update; every backend schedules its micro-batches internally."""
         state.publish_state()
         handler.on_step_begin()
-        _probe_batch_identity(state.global_step, samples)
+        _probe_batch_identity(state.global_step, samples, eval_callback)
         _dump_train_tensors(state.global_step, samples)
         # forward_backward is not sync: a rank's actor-side failure surfaces at the next call on
         # the model handle (twinkle's unread-result check), failing THIS step.

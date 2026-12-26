@@ -123,6 +123,32 @@ def test_r17_final_eval_follows_eval_strategy():
         assert calls == [1], strategy
 
 
+def test_batch_identity_only_projects_inputs_when_enabled(tmp_path, monkeypatch):
+    import json
+
+    from swift.dev.recipe.supervised import SupervisedEvalCallback, _probe_batch_identity
+
+    seen = []
+
+    class Probe(SupervisedEvalCallback):
+
+        def identity_samples(self, samples):
+            seen.append(len(samples))
+            return [dict(labels=s['labels']) for s in samples]
+
+    hook = Probe()
+    inputs = [dict(labels=[4, 5], local_plan=(8, 4))]
+    monkeypatch.delenv('SWIFT_BATCH_IDENTITY_PROBE', raising=False)
+    _probe_batch_identity(0, inputs, hook)
+    assert not seen
+    monkeypatch.setenv('RANK', '0')
+    monkeypatch.setenv('SWIFT_BATCH_IDENTITY_PROBE', str(tmp_path / 'probe'))
+    _probe_batch_identity(0, inputs, hook)
+    _probe_batch_identity(0, [dict(labels=[4, 5])])
+    projected, control = (json.loads(line) for line in (tmp_path / 'probe.rank0.jsonl').read_text().splitlines())
+    assert projected == control and seen == [1] and inputs[0]['local_plan'] == (8, 4)
+
+
 def test_observation_uses_cached_split_without_spending_patience(tmp_path):
     import twinkle
     from datasets import Dataset

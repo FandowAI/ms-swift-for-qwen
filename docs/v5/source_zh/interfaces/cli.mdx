@@ -342,12 +342,12 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - muon_split_qkv: 对 q/k/v 分别正交化。默认为 True。Megatron 专用。
 - muon_use_nesterov: 是否使用 Nesterov 动量。默认为 False。
 - muon_scale_mode: Muon 的缩放方式，可选为 `spectral`，`unit_rms_norm`，`shape_scaling`。默认为 `spectral`。
-- muon_fp32_matmul_prec: Newton-Schulz 矩阵乘的精度，可选为 `low`，`medium`，`high`。默认为 `medium`。Megatron 专用。
+- muon_fp32_matmul_prec: Newton-Schulz 矩阵乘的精度。`muon` 和 `dist_muon` 均支持 `highest`、`high`、`medium`，可选范围与标量优化器无关。模型精度另由 `torch_dtype` 指定；两者均不支持 FP16，`dist_muon` 要求 BF16。默认为 `medium`。Megatron 专用。
 - muon_coefficient_type: Newton-Schulz 的系数类型。默认为 `quintic`。
 - muon_num_ns_steps: Newton-Schulz 迭代次数，越大正交化越精确。默认为 5。
 - muon_tp_mode: Muon 的 TP 模式，可选为 `blockwise`（依赖 TP 宽度），`duplicated`，`distributed`。默认为 `blockwise`。Megatron 专用。
 - muon_extra_scale_factor: Muon 的额外缩放系数。默认为 1.0。
-- muon_scalar_optimizer: 处理 muon 不覆盖的参数（标量，bias，norm）的优化器。默认为 `adam`。
+- muon_scalar_optimizer: 处理 Muon 未覆盖参数的优化器，默认为 `adam`。Megatron 的 `dist_muon` 需要显式设置 `use_distributed_optimizer=false`。选择 `adam` 时，非二维参数及标记为 embedding 或输出层的权重使用 `adam_beta1`、`adam_beta2` 和 `adam_epsilon`；两个 beta 均须在 `[0, 1)` 内，epsilon 须为有限正数。
 - qk_clip_enabled: [v5] 是否启用 QK-Clip（attention logit 峰值超过 tau 时缩放 Q/K 权重，Kimi K2）。默认为 False；预训练模型请勿随意开启，较小的 tau 会破坏 Q/K。
 - qk_clip_tau: [v5] attention logit 上限。默认为 10000.0。
 - sgd_momentum: `optimizer=sgd` 的动量。默认为 0.9。
@@ -382,6 +382,7 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - enable_channel_loss: 启用 channel loss，按数据集的 channel 字段分组统计 loss（无该字段归为默认 channel），兼容 packing/padding_free/loss_scale。默认为 False。
   - 本地和 Ray 监督配方为 Twinkle 内置 `ChannelLoss` 实例启用按文档还原。同一批内不要混用带 `channel` 和省略该字段的文档。开启 packing 或 padding_free 的 Megatron 暂不支持以 HTTP 方式配置内置 `ChannelLoss`。自定义 loss 保持原行为。与 Liger fused linear CE 互斥。
   - Python：`model.add_metric(GroupedValidation, is_training=True, channels=names, packed=True, native_stats=True)` 按更新读取原生 loss 和 token 计数（CP=1，sum 归约，每个文档必须有明确的已注册 channel，每个微批至少有一个监督 token）。未出现的类别计数为 0，不支持 fallback 重命名。验证默认 `native_stats=False`，保留基于 token 分数的 packed 边界检查。
+  - 对于 Megatron 的 packed 输入，若 CP=2、DP=1 且无虚拟流水线，仅在末级各 TP/CP rank 已有完整序列统计时传入 `replicated_cp=True`。指标会核对各副本是否一致并只计一份，不支持直接传入局部序列分片。
 - loss: 监督损失名称，预训练/SFT，embedding，reranker，decision 任务下生效；取各任务的内置名，或 `@register_loss` 注册的自定义 loss 名，内置名与自定义写法见 [插件](./plugins.mdx#loss)。默认为 None，使用各任务默认损失。
 - mrl_dims: embedding 训练的 [MRL](https://arxiv.org/abs/2205.13147) 维度配置，key 为截断的 embedding 维度，value 为 loss 权重，例如 `'{"32": 1.0, "64": 1.0, "128": 1.0}'`；超过 hidden_size 的 key 被忽略。仅在 `task_type='embedding'` 下生效。默认为 None。
 - acc_strategy: 训练和验证时计算 acc 的级别，可选为 `token`，`seq`。默认为 `token`。
@@ -439,7 +440,7 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - ddp_timeout: 集合通信超时（transformers 后端），单位为秒。默认为 None。
 - ddp_find_unused_parameters: 默认为 None。
 - ddp_broadcast_buffers: 每次前向从 rank 0 广播 buffer；没有 buffer 时关闭可提升吞吐。默认为 None。
-- ddp_bucket_cap_mb: all-reduce 的 bucket 大小；越大通信重叠越好，但首次归约更晚。默认为 None。
+- ddp_bucket_cap_mb: Transformers DDP 的分桶大小，单位为 MiB。桶越大，首次归约越晚，通信次数越少。默认为 None。
 - ddp_static_graph: 固定归约顺序，更快，但参数集每步变化时会出错。默认为 None。
 - local_rank: 本进程的 rank，由启动器设置。默认为-1。
 - tensor_model_parallel_size: Megatron TP 大小。默认为 1。
@@ -464,8 +465,9 @@ USE_SWIFT_V5=1 CUDA_VISIBLE_DEVICES=0 swift rl --rlhf_type dpo --model <model> -
 - account_for_embedding_in_pipeline_split: 切分时把 embedding 计为一层。默认为 False。
 - account_for_loss_in_pipeline_split: 切分时把 loss 计为一层。默认为 False。
 - overlap_grad_reduce: 梯度归约与反向重叠；`optimizer=muon` 时拒绝，`dist_muon` 接受。默认为 False。
-- overlap_param_gather: 参数聚合与前向重叠。默认为 False。
-- overlap_param_gather_with_optimizer_step: 参数聚合与优化器 step 重叠，需要 `overlap_param_gather`。默认为 False。
+- ddp_bucket_size: Megatron DDP 每个缓冲区的近似分桶阈值，单位为**元素个数**。需要多个 worker、`overlap_grad_reduce=true` 和 `use_megatron_fsdp=false`。显式正整数覆盖 Megatron 的默认值。实际通信取决于参数布局和对应的数据并行组。Megatron 在流水线后续阶段关闭分桶。默认为 None。
+- overlap_param_gather: 参数聚合与下一次前向重叠。Megatron DDP 需要分布式优化器或 `dist_muon`。由于保存时参数可能尚未聚合完整，DDP 训练仅允许本地全参数监督训练，要求 `save_strategy=no`、`save_safetensors=false`、不恢复，且提供声明 `no_save=True` 并拦截全部保存请求（包括最终导出）的原生 checkpoint I/O 实现。仅靠 CLI 无法关闭最终导出。默认为 False。
+- overlap_param_gather_with_optimizer_step: 参数聚合与优化器 step 重叠，需要 `overlap_param_gather` 和至少两个虚拟流水线阶段（VPP）。`dist_muon` 不支持此选项。默认为 False。
 - overlap_p2p_comm: 流水线 p2p 通信重叠。默认为 True。
 - batch_p2p_comm: 把流水线的发送与接收合并为一次调用。默认为 None，取 Megatron 默认。
 - align_grad_reduce: 对齐 bucket 使每个 rank 在相同偏移归约，否则通信不再重叠。默认为 True。
